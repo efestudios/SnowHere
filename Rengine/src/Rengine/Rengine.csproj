@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>5</LangVersion>
+    <RootNamespace>Rengine</RootNamespace>
+    <AssemblyName>Rengine</AssemblyName>
+    <Version>0.1.0</Version>
+    <Authors>EFE STUDIOS</Authors>
+    <Company>EFE STUDIOS</Company>
+    <Product>Rengine</Product>
+    <Description>Rengine core: a small 2D physics engine (bodies, joints, surfaces, particles, modules) that the Rengine series is built on.</Description>
+    <Copyright>Copyright 2026 EFE STUDIOS</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="" Visible="false" />
+    <None Include="..\..\NOTICE" Pack="true" PackagePath="" Visible="false" />
+  </ItemGroup>
+
+</Project>

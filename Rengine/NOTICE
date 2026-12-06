@@ -1,0 +1,15 @@
+Rengine
+Copyright 2026 EFE STUDIOS
+
+This product includes the Rengine physics engine series developed by
+EFE STUDIOS, including:
+
+  - Rengine (core)
+  - Rengine : Snow (weather physics)
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Any product that uses or redistributes Rengine, in source or binary form,
+must keep this NOTICE file (or its text) together with the product, as
+required by section 4(d) of the Apache License, Version 2.0, for example
+in a credits screen, an about box, or the documentation shipped with it.
