@@ -11,7 +11,7 @@ namespace Rengine
     public static class RengineInfo
     {
         public const string Name = "Rengine";
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
         public const string Author = "EFE STUDIOS";
         public const string License = "Apache-2.0";
         public const string Copyright = "Copyright 2026 EFE STUDIOS";

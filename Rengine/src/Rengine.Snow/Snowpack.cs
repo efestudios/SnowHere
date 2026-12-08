@@ -160,7 +160,7 @@ namespace Rengine.Snow
             return total;
         }
 
-        void Release(HeightField f, Vec2 pos, float area)
+        internal void Release(HeightField f, Vec2 pos, float area)
         {
             var h = SnowReleased;
             if (h != null) h(f, pos, area);
@@ -198,6 +198,88 @@ namespace Rengine.Snow
                 if (below < bestDist) { bestDist = below; best = f; }
             }
             return best;
+        }
+
+        /// <summary>
+        /// The pile a point is on or in: the point is inside its snow, or at most
+        /// <paramref name="grab"/> above the surface. Null when there is none.
+        /// </summary>
+        public HeightField FieldAt(Vec2 point, float grab = 8f)
+        {
+            HeightField best = null;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < fields.Count; i++)
+            {
+                var f = fields[i];
+                if (!f.Enabled || !f.IsSolidAt(point.X)) continue;
+                float sy = f.SurfaceY(point.X);
+                bool inside = f.YDown ? point.Y >= sy - grab && point.Y <= f.BaseY + 2f
+                                      : point.Y <= sy + grab && point.Y >= f.BaseY - 2f;
+                if (!inside) continue;
+                float d = Math.Abs(point.Y - sy);
+                if (d < bestDist) { bestDist = d; best = f; }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Pushes snow like a shovel or plow blade that moves from <paramref name="fromX"/> to
+        /// <paramref name="toX"/> at height <paramref name="bladeY"/>: snow above the blade is
+        /// cut off and piled up in front of it. Pushed past an open ledge end, it falls off.
+        /// Call it every step while the blade moves. Returns the snow area moved.
+        /// </summary>
+        public float Shovel(HeightField f, float fromX, float toX, float bladeY)
+        {
+            if (f == null || toX == fromX) return 0;
+            int dir = toX > fromX ? 1 : -1;
+            float level = Math.Max(0, f.YDown ? f.BaseY - bladeY : bladeY - f.BaseY);
+            float lo = Math.Max(f.Left, Math.Min(fromX, toX)), hi = Math.Min(f.Right - 1e-3f, Math.Max(fromX, toX));
+            if (hi < lo) return 0;
+            int i0 = f.ColumnAt(lo), i1 = f.ColumnAt(hi);
+            var h = f.Columns;
+            float cut = 0;
+            for (int i = i0; i <= i1; i++)
+            {
+                if (f.IsHidden(i) || h[i] <= level) continue;
+                cut += h[i] - level;
+                h[i] = level;
+            }
+            cut *= f.CellWidth;
+            if (cut <= 0) return 0;
+            // the pile goes right in front of the blade, never behind it
+            float r = Math.Max(f.CellWidth * 2f, (float)Math.Sqrt(cut) * 0.8f);
+            float cx = toX + dir * (r + f.CellWidth);
+            float rest = cut;
+            if (!f.OpenEdges || (cx < f.Right && cx >= f.Left))
+            {
+                rest -= f.AddArea(cx, cut, r);
+                if (rest > 1e-3f) rest -= f.AddArea(cx + dir * r, rest, r * 2f);   // pile full: spill forward
+            }
+            if (rest > 1e-3f)
+            {
+                if (f.OpenEdges)
+                {
+                    float ex = dir > 0 ? f.Right + 3f : f.Left - 3f;
+                    Release(f, new Vec2(ex, f.YDown ? f.BaseY - 3f : f.BaseY + 3f), rest);
+                }
+                else
+                {
+                    // closed pile with no room ahead: put it back where it was cut
+                    for (int i = i0; i <= i1 && rest > 1e-3f; i++)
+                        rest -= f.AddToColumn(i, rest / f.CellWidth) * f.CellWidth;
+                }
+            }
+            return cut - Math.Max(0, rest);
+        }
+
+        /// <summary>
+        /// Shovel on whatever pile the blade is on (see <see cref="FieldAt"/>).
+        /// Returns the snow area moved.
+        /// </summary>
+        public float Shovel(Vec2 from, Vec2 to, float grab = 8f)
+        {
+            var f = FieldAt(to, grab) ?? FieldAt(from, grab);
+            return f == null ? 0 : Shovel(f, from.X, to.X, to.Y);
         }
 
         /// <summary>Snow depth at x on the ground pile.</summary>

@@ -5,7 +5,7 @@
     <LangVersion>5</LangVersion>
     <RootNamespace>Rengine</RootNamespace>
     <AssemblyName>Rengine</AssemblyName>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>EFE STUDIOS</Authors>
     <Company>EFE STUDIOS</Company>
     <Product>Rengine</Product>

@@ -9,7 +9,7 @@ namespace Rengine.Snow
     public static class SnowInfo
     {
         public const string Name = "Rengine : Snow";
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
         public const string Credit = "Weather physics by Rengine : Snow (EFE STUDIOS)";
     }
 
@@ -27,6 +27,8 @@ namespace Rengine.Snow
         /// <summary>Rainfall intensity: 0 none, 0.6 light, 1.2 moderate, 2.2+ heavy.</summary>
         public float Rain;
         public bool Thunder;
+        /// <summary>Hail intensity: 0 none, 0.8 some, 1.6+ heavy.</summary>
+        public float Hail;
         /// <summary>WMO weather code this state came from, or -1.</summary>
         public int WmoCode;
         public string Description;
@@ -92,6 +94,7 @@ namespace Rengine.Snow
             w.WindFromDeg = windFromDeg;
             float snow = 0, rain = 0;
             bool thunder = false;
+            float hail = 0;
             string d;
             switch (code)
             {
@@ -118,11 +121,12 @@ namespace Rengine.Snow
                 case 85: snow = 1.2f; d = "snow showers"; break;
                 case 86: snow = 2.4f; d = "heavy snow showers"; break;
                 case 95: rain = 1.6f; thunder = true; d = "thunderstorm"; break;
-                case 96: case 99: rain = 1.8f; thunder = true; d = "thunderstorm with hail"; break;
+                case 96: rain = 1.8f; thunder = true; hail = 0.8f; d = "thunderstorm with hail"; break;
+                case 99: rain = 1.8f; thunder = true; hail = 1.6f; d = "thunderstorm with heavy hail"; break;
                 default: d = "code " + code; break;
             }
             if (snow > 0 && w.WindKmh > 35) { snow *= 1.5f; d += " (blizzard)"; }
-            w.Snow = snow; w.Rain = rain; w.Thunder = thunder; w.Description = d;
+            w.Snow = snow; w.Rain = rain; w.Thunder = thunder; w.Hail = hail; w.Description = d;
             return w;
         }
     }
@@ -187,12 +191,14 @@ namespace Rengine.Snow
             current.WindKmh = RMath.Lerp(current.WindKmh, target.WindKmh, k);
             current.Snow = RMath.Lerp(current.Snow, target.Snow, k);
             current.Rain = RMath.Lerp(current.Rain, target.Rain, k);
+            current.Hail = RMath.Lerp(current.Hail, target.Hail, k);
             current.WindFromDeg = LerpAngle(current.WindFromDeg, target.WindFromDeg, k);
             current.Thunder = target.Thunder;
             current.WmoCode = target.WmoCode;
             current.Description = target.Description;
             if (Math.Abs(current.Snow - target.Snow) < 1e-3f) current.Snow = target.Snow;
             if (Math.Abs(current.Rain - target.Rain) < 1e-3f) current.Rain = target.Rain;
+            if (Math.Abs(current.Hail - target.Hail) < 1e-3f) current.Hail = target.Hail;
 
             Wind.Velocity = new Vec2(current.WindX(WindUnitsPerKmh), 0);
             Wind.Gustiness = 0.15f + Math.Min(0.5f, current.WindKmh / 100f);

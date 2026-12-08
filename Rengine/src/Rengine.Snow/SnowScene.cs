@@ -24,6 +24,10 @@ namespace Rengine.Snow
         public SnowballSystem Snowballs { get; private set; }
         public SnowmanBuilder Snowmen { get; private set; }
         public IcicleSystem Icicles { get; private set; }
+        /// <summary>Blowing snow in strong wind.</summary>
+        public SnowDrift Drift { get; private set; }
+        /// <summary>Leaves, bags and paper the wind carries (spawn them with <see cref="WindBlownSystem.Spawn"/>).</summary>
+        public WindBlownSystem WindBlown { get; private set; }
         /// <summary>Loose ledge snow keeps this much of the ledge's speed.</summary>
         public float ReleaseVelocityScale = 0.5f;
         /// <summary>Loose ledge snow flies at most this fast.</summary>
@@ -79,6 +83,18 @@ namespace Rengine.Snow
             s.Icicles = w.AddModule(new IcicleSystem());
             s.Icicles.Spacing = 28f * scale;
             s.Icicles.MaxLength = 40f * scale;
+
+            s.Drift = w.AddModule(new SnowDrift());
+            s.Drift.ThresholdSpeed = 30f * s.Weather.WindUnitsPerKmh;   // snow blows from about 30 km/h
+            s.Drift.ErosionPerSecond = 2f * scale;
+            s.Drift.ShelterHeight = 2.5f * scale;
+            s.Drift.PuffSize = 3f * scale;
+            s.Drift.BlowOffChunkArea = 40f * scale * scale;
+
+            s.WindBlown = w.AddModule(new WindBlownSystem());
+            s.WindBlown.Wind = s.Weather.Wind;
+            s.WindBlown.TakeOffSpeed = 60f * scale;
+            s.WindBlown.KillBounds = new RRect(screen.Left - 300 * scale, screen.Top - 600 * scale, screen.Right + 300 * scale, screen.Bottom + 100 * scale);
 
             // Loose snow from ledges falls as chunks that land back on the snowpack.
             var precip = s.Precipitation;

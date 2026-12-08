@@ -12,6 +12,10 @@ namespace Rengine.Snow
         public const int Drop = 2;
         /// <summary>A clump of loose snow (from a ledge, a shattered snowball...).</summary>
         public const int Chunk = 3;
+        /// <summary>A hailstone: falls fast, bounces, knocks bodies and melts away.</summary>
+        public const int Hail = 4;
+        /// <summary>Blowing snow lifted by the wind (only visual, the snow itself moves in the snowpack).</summary>
+        public const int Drift = 5;
     }
 
     /// <summary>Lets game code change a new particle before it is added (look, speed...).</summary>
@@ -30,7 +34,8 @@ namespace Rengine.Snow
     /// </summary>
     public class Precipitation : ParticleSystem
     {
-        float flakeDebt, dropDebt;
+        float flakeDebt, dropDebt, hailDebt;
+        readonly System.Collections.Generic.List<Body> nearBodies = new System.Collections.Generic.List<Body>();
 
         public Precipitation(RRect area, int capacity = 6000) : base(capacity, SnowInfo.Name + " / Precipitation")
         {
@@ -48,6 +53,16 @@ namespace Rengine.Snow
         public float FlakesPerSecond = 50f;
         /// <summary>Raindrops per second for every 1000 units of width at intensity 1.</summary>
         public float DropsPerSecond = 110f;
+        /// <summary>Hailstones per second for every 1000 units of width at intensity 1.</summary>
+        public float HailPerSecond = 25f;
+        /// <summary>How many times a hailstone bounces before it stays.</summary>
+        public int HailBounces = 2;
+        /// <summary>Bounciness of hail (0..1).</summary>
+        public float HailRestitution = 0.45f;
+        /// <summary>Seconds a resting hailstone takes to melt (when it is above freezing it melts twice as fast).</summary>
+        public float HailMeltSeconds = 5f;
+        /// <summary>Mass of a hailstone for knocking bodies (impulse = mass * speed).</summary>
+        public float HailMass = 0.002f;
         /// <summary>Snow area one flake adds when it lands.</summary>
         public float FlakeArea = 2.2f;
         /// <summary>Water area one raindrop adds when it lands.</summary>
@@ -74,6 +89,8 @@ namespace Rengine.Snow
 
         /// <summary>Fires when a flake, drop or chunk lands: (particle, surface).</summary>
         public event Action<Particle, ISurface> Landed;
+        /// <summary>Fires when a hailstone hits a body: (body, hailstone).</summary>
+        public event Action<Body, Particle> HailHit;
 
         public int CountOf(int kind)
         {
@@ -91,10 +108,12 @@ namespace Rengine.Snow
             float widthK = Area.Width / 1000f;
             flakeDebt += Math.Max(0, w.Snow) * IntensityScale * FlakesPerSecond * widthK * dt;
             dropDebt += Math.Max(0, w.Rain) * IntensityScale * DropsPerSecond * widthK * dt;
+            hailDebt += Math.Max(0, w.Hail) * IntensityScale * HailPerSecond * widthK * dt;
             // Spawn upwind so slanted snow still covers the whole screen.
             float windX = weather.Wind.Velocity.X;
             while (flakeDebt >= 1f) { flakeDebt -= 1f; SpawnFlake(world.Random, windX); }
             while (dropDebt >= 1f) { dropDebt -= 1f; SpawnDrop(world.Random, windX); }
+            while (hailDebt >= 1f) { hailDebt -= 1f; SpawnHail(world.Random, windX); }
         }
 
         float SpawnX(RandomX r, float windX, float fallSpeed)
@@ -146,6 +165,41 @@ namespace Rengine.Snow
             Add(ref p);
         }
 
+        public void SpawnHail(RandomX r, float windX = 0)
+        {
+            if (Count >= Capacity) return;
+            float depth = r.NextFloat();
+            var p = Particle.Create(Vec2.Zero, Vec2.Zero, (2.5f + depth * 3f) * Scale, PrecipitationKind.Hail);
+            p.GravityScale = 1f;
+            p.Drag = 0.2f;
+            p.FieldScale = 0.6f;
+            p.Depth = depth;
+            p.Spin = r.Range(-400f, 400f);
+            p.C0 = (520f + depth * 220f) * Scale;   // most fall speed
+            p.Position = new Vec2(SpawnX(r, windX, p.C0), Area.Top - r.Range(2f, 60f) * Scale);
+            p.Velocity = new Vec2(windX * p.FieldScale, p.C0 * 0.8f);
+            Add(ref p);
+        }
+
+        /// <summary>
+        /// Adds a puff of blowing snow (visual only, it passes through everything and fades
+        /// after <paramref name="life"/> seconds).
+        /// </summary>
+        public void SpawnDrift(Vec2 position, Vec2 velocity, float size, float life)
+        {
+            if (Count >= Capacity) return;
+            var p = Particle.Create(position, velocity, size, PrecipitationKind.Drift);
+            p.GravityScale = 0.12f;
+            p.Drag = 0.5f;
+            p.FieldScale = 1.5f;
+            p.Depth = 1f;
+            p.Life = life;
+            p.Flags |= ParticleFlags.NoCollide;
+            var w = World;
+            p.Phase = w != null ? w.Random.Range(0f, RMath.TwoPi) : 0f;
+            Add(ref p);
+        }
+
         /// <summary>Throws out a clump of loose snow that lands back on the snowpack.</summary>
         public void SpawnChunk(Vec2 position, Vec2 velocity, float area, ISurface ignore = null)
         {
@@ -170,7 +224,18 @@ namespace Rengine.Snow
 
         void Move(ref Particle p, float dt)
         {
-            if (p.Kind == PrecipitationKind.Chunk) return;
+            if (p.Kind == PrecipitationKind.Hail)
+            {
+                if (p.Velocity.Y > p.C0) p.Velocity.Y = p.C0;   // terminal speed
+                if (p.UserInt >= 100)
+                {
+                    // resting: slides to a stop and melts
+                    p.Velocity.X *= 1f / (1f + 6f * dt);
+                    p.Spin *= 1f / (1f + 6f * dt);
+                }
+                return;
+            }
+            if (p.Kind != PrecipitationKind.Flake && p.Kind != PrecipitationKind.Drop) return;
             // Fall at the particle's own speed with a slight flutter.
             float target = p.C0;
             if (p.Kind == PrecipitationKind.Flake) target *= 1f + 0.15f * (float)Math.Sin(p.Age * 2.3f + p.Phase);
@@ -204,6 +269,9 @@ namespace Rengine.Snow
             var field = surface as HeightField;
             bool snowField = pack != null && field != null && pack.Owns(field);
 
+            if (p.Kind == PrecipitationKind.Hail) return !HailLand(ref p, c, weather);
+            if (p.Kind == PrecipitationKind.Drift) return true;
+
             if (p.Kind == PrecipitationKind.Flake || p.Kind == PrecipitationKind.Chunk)
             {
                 float area = p.Kind == PrecipitationKind.Flake ? FlakeArea * Scale * Scale : p.Phase;
@@ -227,6 +295,64 @@ namespace Rengine.Snow
             var h = Landed;
             if (h != null) h(p, surface);
             return true;
+        }
+
+        // Returns true while the hailstone stays (bounces or rests).
+        bool HailLand(ref Particle p, SurfaceContact c, WeatherSystem weather)
+        {
+            Vec2 rv = p.Velocity - c.SurfaceVelocity;
+            float vn = Vec2.Dot(rv, c.Normal);
+            if (p.UserInt < 100)
+            {
+                if (vn < 0 && p.UserInt < HailBounces && -vn > 60f * Scale)
+                {
+                    // bounce
+                    p.Velocity -= c.Normal * ((1f + HailRestitution) * vn);
+                    var w = World;
+                    if (w != null) p.Velocity.X += w.Random.Range(-40f, 40f) * Scale;
+                    p.UserInt++;
+                    return true;
+                }
+                // comes to rest and starts melting
+                p.UserInt = 100;
+                bool warm = weather != null && !weather.Freezing;
+                p.Life = p.Age + HailMeltSeconds * (warm ? 0.5f : 1f) * (0.6f + 0.4f * p.Depth);
+            }
+            return true;
+        }
+
+        public override void PostStep(World world, float dt)
+        {
+            base.PostStep(world, dt);
+            // hailstones knock bodies (snowballs, snowmen, sleds...)
+            var items = Items;
+            for (int i = 0; i < Count; i++)
+            {
+                if (items[i].Kind != PrecipitationKind.Hail || items[i].UserInt >= 100) continue;
+                Particle p = items[i];
+                float pr = p.Size * 0.5f;
+                nearBodies.Clear();
+                world.BodiesInCircle(p.Position, pr + 1f, nearBodies);
+                for (int k = 0; k < nearBodies.Count; k++)
+                {
+                    var b = nearBodies[k];
+                    if (b.InvMass <= 0 || b.Mask == 0) continue;
+                    Vec2 d = p.Position - b.Position;
+                    float dist = d.Length;
+                    if (dist < 1e-4f || dist > b.Radius + pr) continue;
+                    Vec2 n = d / dist;
+                    float vn = Vec2.Dot(p.Velocity - b.Velocity, n);
+                    if (vn >= 0) continue;
+                    b.AddImpulse(n * (vn * HailMass));
+                    p.Velocity -= n * ((1f + HailRestitution) * vn);
+                    p.Position = b.Position + n * (b.Radius + pr + 0.5f);
+                    p.UserInt++;
+                    var h = HailHit;
+                    if (h != null) h(b, p);
+                    break;
+                }
+                items[i] = p;
+            }
         }
     }
 }

@@ -36,6 +36,8 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using System;
+using Rengine;
+using Rengine.Snow;
 
 
 static class Native
@@ -69,30 +71,14 @@ static class Program
 }
 
 // ---------------- Veri siniflari ----------------
-class Flake { public float x, y, vy, phase, swayA, swayF, rot, rotSpd; public int kind, layer; }
-class Chunk { public float x, y, vx, vy, r; public int variant; }
-class Joint { public Body a, b; }  // a: alttaki, b: ustteki
-class Body
-{
-    public float x, y, px, py, r, rot, supY, throwVx, throwVy;
-    public bool held, grounded, snowman, hinted;
-    public Joint below, above;
-    public float hatAng, hatVel, armAng, armVel, lastVx, hatSnow;
-    public float[] tA, tR, tS;
-    public float Mass { get { return r * r; } }
-}
-class Debris { public int kind; public float x, y, vx, vy, ang, angVel, size, w, life; public bool resting; }
-class Icicle { public float off, len, maxLen, w; }
+// Fizik Rengine : Snow motorunda; burada sadece gorunus bilgileri var.
+class BallLook { public float[] tA, tR, tS; }
+class SnowmanLook { public float hatAng, hatVel, armAng, armVel, lastVx, hatSnow; }
+class DebrisInfo { public int kind; public float ang, angVel, size, w, life; public bool resting; public Rengine.Body body; }
 class WinInfo
 {
-    public IntPtr hwnd; public Rectangle rect; public float[] cap; public bool[] vis;
-    public bool noSnow, seen; public float spillL, spillR;
-    public List<Icicle> icicles = new List<Icicle>();
-    public void Reset()
-    {
-        int n = Math.Max(1, rect.Width / SnowForm.CW);
-        cap = new float[n]; vis = new bool[n]; icicles.Clear(); spillL = spillR = 0;
-    }
+    public IntPtr hwnd; public Rectangle rect; public HeightField ledge;
+    public bool noSnow, seen;
 }
 class Vehicle { public int kind, dir; public float x, speed, lastFront, pushed; }
 class Msg { public string text; public float x, y, life; }
@@ -111,19 +97,25 @@ partial class SnowForm : Form
 
     int W, H, N;
     float groundY, s, maxH, maxCap, G, shatterV;
-    float[] h;
+    float[] h;   // yerdeki kar: Rengine zemininin sutunlari (ayni dizi)
 
-    readonly List<Flake> flakes = new List<Flake>();
-    readonly List<Chunk> chunks = new List<Chunk>();
-    readonly List<Body> bodies = new List<Body>();
-    readonly List<Joint> joints = new List<Joint>();
-    readonly List<Debris> debris = new List<Debris>();
+    // Rengine : Snow
+    World world;
+    WeatherSystem weatherSys;
+    Snowpack pack;
+    HeightField ground;
+    WaterFlow wflow;
+    Precipitation precip;
+    SnowballSystem balls;
+    SnowmanBuilder snowmen;
+    IcicleSystem icicleSys;
+
+    readonly List<DebrisInfo> debris = new List<DebrisInfo>();
     readonly List<Vehicle> vehicles = new List<Vehicle>();
     readonly List<Msg> msgs = new List<Msg>();
     readonly Dictionary<IntPtr, WinInfo> wins = new Dictionary<IntPtr, WinInfo>();
     List<WinInfo> zOrder = new List<WinInfo>();
 
-    Body held;
     float t, blizzard, nextVehicle = 25;
     int tick;
     bool snowing = true, demo;
@@ -160,12 +152,12 @@ partial class SnowForm : Form
         try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.BelowNormal; } catch { }
         s = H / 1080f;
         N = W / CW + 2;
-        h = new float[N];
         // baslangicta yerde kar yok (eskiden ince bir tabaka hep beyaz cizgi gibi kaliyordu)
         maxH = H * 0.2f;
         maxCap = 42 * s;
         G = 0.55f * s;
         shatterV = 13f * s;
+        SetupEngine();
 
         msgFont = new Font("Segoe UI", 15 * s, FontStyle.Bold);
         bSnow = new SolidBrush(SNOW); bShade = new SolidBrush(SHADE); bEdge = new SolidBrush(EDGE);
@@ -211,7 +203,52 @@ partial class SnowForm : Form
             for (int i = 0; i < N; i++) h[i] = 30 * s;
             SpawnSnowman(W * 0.3f);
             SpawnSnowman(W * 0.7f);
-            testRain = 60; testWind = 60;
+            testRain = 60; testWind = 60; testHail = 60; nextSled = 3;
+        }
+
+        int kareArg = Array.IndexOf(cmd, "--kare");
+        if (kareArg >= 0)
+        {
+            // tani: birkac saniye sonra kendi karesini PNG'ye kaydet ve cik (masaustu yakalanmaz)
+            string outPng = kareArg + 1 < cmd.Length ? cmd[kareArg + 1] : "kare.png";
+            int waitMs = 14000;
+            int secArg;
+            if (kareArg + 2 < cmd.Length && int.TryParse(cmd[kareArg + 2], out secArg)) waitMs = Math.Max(1, secArg) * 1000;
+            System.Windows.Forms.Timer shot = new System.Windows.Forms.Timer { Interval = waitMs };
+            shot.Tick += (o, e) =>
+            {
+                shot.Stop();
+                using (Bitmap bm = new Bitmap(W, H))
+                {
+                    using (Graphics g = Graphics.FromImage(bm))
+                    {
+                        g.Clear(KEY);
+                        OnPaint(new PaintEventArgs(g, new Rectangle(0, 0, W, H)));
+                    }
+                    // seffaf (anahtar renkli) pikselleri laciverte boya; pembe kalan her sey ekranda leke olur
+                    var bd = bm.LockBits(new Rectangle(0, 0, W, H), System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    int[] px = new int[W * H];
+                    System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, px, 0, px.Length);
+                    int key = KEY.ToArgb(), bg = Color.FromArgb(40, 52, 72).ToArgb(), pink = 0;
+                    for (int i = 0; i < px.Length; i++)
+                    {
+                        if (px[i] == key) { px[i] = bg; continue; }
+                        Color c = Color.FromArgb(px[i]);
+                        if (c.R > 150 && c.B > 150 && c.G < c.R - 60) pink++;
+                    }
+                    System.Runtime.InteropServices.Marshal.Copy(px, 0, bd.Scan0, px.Length);
+                    bm.UnlockBits(bd);
+                    System.IO.File.WriteAllText(outPng + ".pink.txt", "pembe_piksel=" + pink);
+                    bm.Save(outPng, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                System.IO.File.WriteAllText(outPng + ".txt", "balls=" + balls.Balls.Count + " snowmen=" + snowmen.Snowmen.Count +
+                    " particles=" + precip.Count + " water=" + wflow.TotalArea + " groundAvg=" + AvgH() + " ledges=" + zOrder.Count + " ms=" + frameMsAvg + " drift=" + precip.CountOf(PrecipitationKind.Drift) + " moved=" + drift.LastMoved + " hail=" + precip.CountOf(PrecipitationKind.Hail) +
+                    " flyers=" + flyers.Objects.Count + " sleds=" + sleds.Count + " windKmh=" + weatherSys.Current.WindKmh + " windX=" + weatherSys.Wind.Velocity.X + " thr=" + drift.ThresholdSpeed + " testWind=" + testWind + " eff=" + EffWindX() + " auto=" + autoMode + " manWind=" + manWind + " blizzard=" + blizzard);
+                if (tray != null) tray.Visible = false;
+                Environment.Exit(0);
+            };
+            shot.Start();
+            traceFile = outPng + ".trace.txt";
         }
 
         timer.Interval = 33;
@@ -403,9 +440,10 @@ partial class SnowForm : Form
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add("Kar fırtınası başlat", null, (o, e) => StartBlizzard(15));
         menu.Items.Add("Kardan adam koy", null, (o, e) => SpawnSnowman(80 * s + (float)rnd.NextDouble() * (W - 160 * s)));
-        menu.Items.Add("Pencerelerdeki karı dök", null, (o, e) => { foreach (WinInfo w in zOrder) { DumpSnow(w, 0, 0); w.Reset(); } });
+        menu.Items.Add("Pencerelerdeki karı dök", null, (o, e) => { foreach (WinInfo w in zOrder) { DumpSnow(w, 0, 0); ResetLedge(w); } });
         menu.Items.Add("Kar küreme aracı gönder", null, (o, e) => SpawnVehicle(0));
         menu.Items.Add("Kar motoru gönder", null, (o, e) => SpawnVehicle(1));
+        menu.Items.Add("Kızakçı kardan adam gönder", null, (o, e) => SpawnSled());
         AddExtraMenu(menu);
         ToolStripMenuItem toggle = new ToolStripMenuItem("Kar yağışı açık");
         toggle.Checked = true;
@@ -415,20 +453,26 @@ partial class SnowForm : Form
         menu.Items.Add("Her şeyi temizle", null, (o, e) =>
         {
             for (int i = 0; i < N; i++) h[i] = 0;
-            bodies.Clear(); joints.Clear(); debris.Clear(); chunks.Clear(); held = null;
-            foreach (WinInfo w in zOrder) w.Reset();
+            balls.Clear();
+            foreach (DebrisInfo d in debris) world.RemoveBody(d.body);
+            debris.Clear();
+            precip.Clear();
+            wflow.Clear();
+            icicleSys.Clear();
+            ClearExtras();
+            foreach (WinInfo w in zOrder) ResetLedge(w);
         });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Çıkış", null, (o, e) => { tray.Visible = false; Application.Exit(); });
 
         tray = new NotifyIcon();
         tray.Icon = Icon.FromHandle(bmp.GetHicon());
-        tray.Text = "SnowHere! - sağ tık: menü";
+        tray.Text = "SnowHere! " + AppVersion + " - sağ tık: menü";
         tray.ContextMenuStrip = menu;
         tray.Visible = true;
         tray.DoubleClick += (o, e) => StartBlizzard(15);
-        tray.ShowBalloonTip(7000, "SnowHere! ❄",
-            "Yerdeki kardan tut ve sürükle: kartopu büyür. Fırlatabilirsin!\n3 büyük topu üst üste koy: kardan adam + fırtına.\nYüksekten bırakılan top dağılır. Pencereyi oynatınca üstündeki kar düşer.",
+        tray.ShowBalloonTip(7000, "SnowHere! " + AppVersion + " ❄",
+            "Yerdeki kardan tut ve sürükle: kartopu büyür. Fırlatabilirsin!\n3 büyük topu üst üste koy: kardan adam + fırtına.\nSağ tık basılı tutup sürükle: kar küre.\nPencereyi oynatınca üstündeki kar düşer.",
             ToolTipIcon.Info);
     }
 
@@ -441,6 +485,8 @@ partial class SnowForm : Form
     // =====================================================================
     //  YARDIMCILAR
     // =====================================================================
+    string traceFile;   // --kare tani modu
+    float AvgH() { float a = 0; for (int i = 0; i < N; i++) a += h[i]; return a / N; }
     float R01() { return (float)rnd.NextDouble(); }
     float RR(float a, float b) { return a + (b - a) * (float)rnd.NextDouble(); }
     int Col(float x) { int c = (int)(x / CW); return c < 0 ? 0 : (c >= N ? N - 1 : c); }
@@ -465,117 +511,295 @@ partial class SnowForm : Form
         vehicles.Add(v);
     }
 
-    Body NewBall(float x, float y, float r)
+    // =====================================================================
+    //  RENGINE : SNOW KURULUMU
+    //  SnowHere'in butun fizigi (kar, yagis, ruzgar, kartopu, kardan adam,
+    //  su, buz sarkiti) Rengine : Snow motorunda calisir. Birimler: piksel ve saniye.
+    // =====================================================================
+    const float DT = 1f / 30f;
+
+    void SetupEngine()
     {
-        Body b = new Body { x = x, y = y, px = x, py = y, r = r };
-        b.tA = new float[10]; b.tR = new float[10]; b.tS = new float[10];
-        for (int k = 0; k < 10; k++) { b.tA[k] = R01() * 6.283f; b.tR[k] = RR(0.15f, 0.78f); b.tS[k] = RR(0.07f, 0.16f); }
-        bodies.Add(b);
-        return b;
+        world = new World(new Vec2(0, 495f * s));      // 0.55 px/kare^2, 30 fps
+        world.FixedDt = DT;
+        world.Iterations = 4;
+        world.Random = new RandomX((ulong)DateTime.Now.Ticks);
+        world.Bounds = new RRect(0, -3000 * s, W, H);
+        world.ImpactThreshold = 60 * s;
+        world.RestitutionThreshold = 40 * s;
+        world.MaxSeparationSpeed = 400 * s;
+        world.Impact += OnWorldImpact;
+
+        weatherSys = world.AddModule(new WeatherSystem(WeatherState.Clear(-2)));
+        weatherSys.WindUnitsPerKmh = 2.4f * s;
+        weatherSys.Wind.ParticleCoupling = 2.5f;
+        weatherSys.Wind.Coupling = 0;                   // toplar ruzgardan etkilenmez
+        weatherSys.Lightning += strength => MakeBolt();
+
+        pack = world.AddModule(new Snowpack());
+        pack.ReposeSlope = 2.2f * s / CW;
+        pack.LedgeReposeSlope = 2.6f * s / CW;
+        pack.SlideRate = 0.6f;
+        pack.MeltPerDegree = 0.045f * s;
+        pack.MaxMeltDegrees = 4f;
+        pack.LedgeMeltFactor = 1.5f;
+        pack.WaterPerSnow = 0.1f;
+        pack.LedgeEdgeBase = 1.5f * s;
+        pack.LedgeEdgeSlope = 1.9f * s;
+        pack.SpillChunkArea = 90 * s * s;
+        pack.ThinLayerHeight = 3 * s;                   // kar yagmiyorsa ince tabaka kaybolur
+        pack.ThinLayerDecay = 0.12f * s;
+        ground = pack.CreateGround(0, groundY, N * CW, CW, maxH);
+        h = ground.Columns;
+        N = h.Length;
+        pack.SnowReleased += OnSnowReleased;
+
+        wflow = world.AddModule(new WaterFlow(ground));
+        wflow.DrainWidth = 16 * s;
+        wflow.DrainFlowSpeed = 108 * s;
+        wflow.Evaporation = 0.05f * s;
+        wflow.DrainRate = 4000 * s;
+
+        precip = world.AddModule(new Precipitation(new RRect(0, 0, W, H), 12000));
+        precip.Scale = s;
+        precip.FlakesPerSecond = 50f;
+        precip.DropsPerSecond = 110f;
+        precip.FlakeArea = 7f / s;                      // * Scale^2 = 7s px^2 (ortalama tane)
+        precip.DropArea = 1.2f;
+        precip.RainMeltHeight = 0.25f;
+        precip.BackgroundDepth = 0.41f;                 // uzak taneler (katman 0) yere konmaz
+        precip.SpawnMargin = 250 * s;
+        precip.OnSpawn = InitParticle;
+
+        balls = world.AddModule(new SnowballSystem());
+        balls.Density = 0.001f / (s * s);
+        balls.ShatterSpeed = shatterV * 30;
+        balls.BallShatterFactor = 1.15f;
+        balls.MinShatterRadius = 6 * s;
+        balls.ChunkSpeed = 110 * s;
+        balls.MinChunkRadius = 1.5f * s;
+        balls.MaxChunkRadius = 9 * s;
+        balls.RollingResistance = 0.25f;
+        balls.GrowWhenRolling = false;                  // top sadece surukleyince buyur
+        balls.MaxRadius = 85 * s;
+        balls.HoldSink = 4 * s;
+        balls.MaxTakePerStep = 8 * s;
+        balls.MaxThrowSpeed = 45 * s * 30;
+        balls.Created += OnBallCreated;
+
+        snowmen = world.AddModule(new SnowmanBuilder());
+        snowmen.MinRadius = 22 * s;
+        snowmen.StickSpeed = 6 * s * 30;
+        snowmen.MaxOffCenter = 0.55f;
+        snowmen.Stiffness = 0.7f;
+        snowmen.BreakFactor = 0.7f;
+        snowmen.BreakExtra = 5 * s;
+        snowmen.Built += OnSnowmanBuilt;
+        snowmen.StackTooSmall += (a, b, c) => Say("Daha büyük kartopları lazım!", c.Position.X, c.Position.Y - c.Radius - 30 * s);
+
+        icicleSys = world.AddModule(new IcicleSystem());
+        icicleSys.IgnoreTemperature = true;
+        icicleSys.GrowMaxC = 0.5f;
+        icicleSys.GrowthPerSecond = 1.2f * s;
+        icicleSys.MeltPerSecond = 0.25f * s;
+        icicleSys.Spacing = 22 * CW;
+        icicleSys.MaxLength = 55 * s;
+        icicleSys.MinLengthFraction = 10f / 55f;
+        icicleSys.MinWidth = 4 * s;
+        icicleSys.MaxWidth = 9 * s;
+        icicleSys.MinSnowDepth = 6 * s;
+        icicleSys.SeedChancePerSecond = 0.18f;
+        icicleSys.Dropped += OnIcicleDropped;
+        SetupExtras();
     }
+
+    static int FlakeLayer(float depth) { return depth < 0.41f ? 0 : (depth < 0.91f ? 1 : 2); }
+
+    static readonly int[] layer1Kinds = { 2, 3, 4, 2, 3, 5, 6, 8 };
+    static readonly int[] layer2Kinds = { 6, 7, 9, 10, 11, 7 };
+
+    // yeni tane / damla / parca: gorunus ve hiz (SnowHere'in kar katmanlari)
+    void InitParticle(ref Particle p)
+    {
+        if (p.Kind == PrecipitationKind.Flake)
+        {
+            int layer = FlakeLayer(p.Depth);
+            float vy, swayA, swayF, lw, rotSpd = RR(-1.5f, 1.5f);
+            if (layer == 0) { p.UserInt = rnd.Next(2); vy = RR(0.5f, 0.9f); swayA = 0.25f; swayF = RR(0.6f, 1.2f); lw = 0.5f; }
+            else if (layer == 1) { p.UserInt = layer1Kinds[rnd.Next(layer1Kinds.Length)]; vy = RR(1.1f, 1.9f); swayA = RR(0.3f, 0.8f); swayF = RR(0.8f, 1.8f); lw = 0.85f; }
+            else { p.UserInt = layer2Kinds[rnd.Next(layer2Kinds.Length)]; vy = RR(1.8f, 2.8f); swayA = RR(0.6f, 1.4f); swayF = RR(0.6f, 1.3f); lw = 1.2f; rotSpd = RR(-3, 3); }
+            if (blizzard > 0) vy *= 1.6f;
+            p.C0 = vy * s * 30;          // px/s
+            p.C1 = swayA * s * 30;
+            p.C2 = swayF;
+            p.FieldScale = lw;
+            p.Size = 1;                  // carpisma icin nokta
+            p.Rotation = R01() * 60;     // derece
+            p.Spin = rotSpd * 30;
+            p.Position.Y = -30 * s;
+            p.Velocity = new Vec2(weatherSys.Wind.Velocity.X * lw, p.C0);
+        }
+        else if (p.Kind == PrecipitationKind.Hail)
+        {
+            p.Size *= 1.5f;              // ekranda iyi gorunsun
+        }
+        else if (p.Kind == PrecipitationKind.Drop)
+        {
+            p.C0 = RR(16, 22) * s * 30;
+            p.C1 = RR(10, 18) * s;       // cizgi uzunlugu
+            p.FieldScale = 1.4f;
+            p.Size = 1;
+            p.Position.Y = -20 * s;
+            p.Velocity = new Vec2(weatherSys.Wind.Velocity.X * 1.4f, p.C0);
+        }
+    }
+
+    // pencere ustunden / kenarindan dusen kar
+    void OnSnowReleased(HeightField field, Vec2 pos, float area)
+    {
+        Vec2 v;
+        if (pos.X < field.Left) v = new Vec2(-RR(0.3f, 1.2f) * s * 30, 0);
+        else if (pos.X > field.Right) v = new Vec2(RR(0.3f, 1.2f) * s * 30, 0);
+        else v = new Vec2(field.Velocity.X * RR(0.6f, 1.2f) + RR(-0.6f, 0.6f) * s * 30, field.Velocity.Y * RR(0.5f, 1.1f) + RR(-1, 0.5f) * s * 30);
+        // buyuk parcalari bol
+        int parts = Math.Max(1, Math.Min(6, (int)(area / (60 * s * s))));
+        for (int k = 0; k < parts; k++)
+            precip.SpawnChunk(new Vec2(pos.X + RR(-2, 2), pos.Y - k * 3 * s), v + new Vec2(RR(-8, 8) * s, 0), area / parts, field);
+    }
+
+    // eski API: hiz piksel/kare
+    void AddChunk(float x, float y, float vx, float vy, float r)
+    {
+        precip.SpawnChunk(new Vec2(x, y), new Vec2(vx * 30, vy * 30), (float)Math.PI * r * r);
+    }
+
+    void OnBallCreated(Snowball sb)
+    {
+        BallLook L = new BallLook();
+        L.tA = new float[10]; L.tR = new float[10]; L.tS = new float[10];
+        for (int k = 0; k < 10; k++) { L.tA[k] = R01() * 6.283f; L.tR[k] = RR(0.15f, 0.78f); L.tS[k] = RR(0.07f, 0.16f); }
+        sb.UserData = L;
+    }
+
+    Snowball NewBall(float x, float y, float r) { return balls.Create(new Vec2(x, y), r); }
 
     void SpawnSnowman(float x)
     {
         float gy = Ground(x);
-        Body a = NewBall(x, gy - 42 * s, 42 * s);
-        Body m = NewBall(x, a.y - 60 * s, 31 * s);
-        Body hd = NewBall(x, m.y - 45 * s, 23 * s);
-        Join(a, m); Join(m, hd);
+        Snowball a = NewBall(x, gy - 42 * s, 42 * s);
+        Snowball m = NewBall(x, a.Position.Y - 60 * s, 31 * s);
+        Snowball hd = NewBall(x, m.Position.Y - 45 * s, 23 * s);
+        snowmen.Build(a, m, hd);
     }
 
-    void Join(Body lower, Body upper)
+    void OnSnowmanBuilt(Snowman sm)
     {
-        Joint j = new Joint { a = lower, b = upper };
-        lower.above = j; upper.below = j;
-        joints.Add(j);
+        sm.UserData = new SnowmanLook();
+        sm.Collapsed += PopAccessories;
+        if (snowmanStorm) StartBlizzard(16);
+        Say("Kardan adam! Kar fırtınası başladı!", sm.Bottom.Position.X, sm.Head.Position.Y - sm.Head.Radius * 2.6f);
     }
 
-    Body ChainBase(Body b) { while (b.below != null) b = b.below.a; return b; }
-    int CountDown(Body b) { int n = 1; while (b.below != null) { b = b.below.a; n++; } return n; }
-    int CountUp(Body b) { int n = 1; while (b.above != null) { b = b.above.b; n++; } return n; }
-
-    List<Body> Chain(Body baseB)
+    // ---------------- dusen parcalar (sapka, kollar, havuc, komur, buz) ----------------
+    void SpawnDebris(int kind, float x, float y, float vx, float vy, float ang, float angVel, float size, float wdt, float life)
     {
-        List<Body> l = new List<Body>();
-        Body b = baseB;
-        l.Add(b);
-        while (b.above != null) { b = b.above.b; l.Add(b); }
-        return l;
+        DebrisInfo d = new DebrisInfo { kind = kind, ang = ang, angVel = angVel, size = size, w = wdt, life = life };
+        Rengine.Body b = new Rengine.Body(new Vec2(x, y), Math.Max(1.5f * s, HalfExt(d)), 0.05f);
+        b.Layer = 2; b.Mask = 0;              // birbirleriyle ve toplarla carpismaz, sadece zemine konar
+        b.RollWhenGrounded = false;
+        b.Restitution = 0.3f;
+        b.Friction = 0.9f;
+        b.LinearDamping = 0.15f;
+        b.Velocity = new Vec2(vx * 30, vy * 30);
+        b.Tag = d;
+        world.AddBody(b);
+        d.body = b;
+        debris.Add(d);
     }
 
-    // --- destek yuzeyi (zemin veya pencere ustu) ---
-    // prevBottom'dan bottom'a inen bir nokta icin, gectigi en ust yuzeyi bulur.
-    bool FindSupport(float x, float prevBottom, float bottom, float tol, out float surf, out WinInfo win)
+    float HalfExt(DebrisInfo d)
     {
-        surf = float.MaxValue; win = null;
-        bool found = false;
-        foreach (WinInfo w in zOrder)
+        switch (d.kind)
         {
-            if (w.noSnow || !capsOn) continue;
-            if (x < w.rect.Left || x >= w.rect.Left + w.cap.Length * CW) continue;
-            int i = (int)((x - w.rect.Left) / CW);
-            if (i < 0 || i >= w.cap.Length || !w.vis[i]) continue;
-            float sy = w.rect.Top - w.cap[i];
-            if (prevBottom <= sy + tol && bottom >= sy && sy < surf) { surf = sy; win = w; found = true; }
+            case 0: return d.size * 0.62f;
+            case 1: return 3 * s;
+            case 2: return d.size * 0.14f;
+            case 4: return d.w * 0.5f;
+            default: return d.size * 0.5f;
         }
-        float gs = Ground(x);
-        if (bottom >= gs && gs < surf) { surf = gs; win = null; found = true; }
-        return found;
     }
 
-    void Deposit(WinInfo w, float x, float area)
+    void OnIcicleDropped(Rengine.Snow.Icicle ic)
     {
-        if (w == null)
+        if (ic.Length < 4 * s) return;
+        Vec2 v = ic.Ledge.Velocity;
+        SpawnDebris(4, ic.X, ic.RootY + ic.Length / 2, v.X / 30 * 0.8f, v.Y / 30 * 0.5f, 0, RR(-0.05f, 0.05f), ic.Length, ic.Width, 20);
+    }
+
+    void OnWorldImpact(ImpactInfo info)
+    {
+        OnSledImpact(info);
+        DebrisInfo d = info.Body.Tag as DebrisInfo;
+        if (d == null || d.life <= 0) return;
+        if ((d.kind == 4 && info.Speed > 6 * s * 30) || (d.kind == 5 && info.Speed > 4 * s * 30 && d.life > 2))
         {
-            int c0 = Col(x);
-            int spread = Math.Max(1, (int)(Math.Sqrt(area) / CW / 2));
-            float per = area / CW / (2 * spread + 1);
-            for (int i = -spread; i <= spread; i++)
+            // buz kirilir
+            int nshard = d.kind == 4 ? 5 + (int)(d.size / (8 * s)) : 0;
+            float y = info.Point.Y - 3 * s;
+            for (int k = 0; k < nshard; k++)
+                SpawnDebris(5, info.Body.Position.X + RR(-4, 4) * s, y, RR(-4, 4) * s, -RR(2, 6) * s, R01() * 360, RR(-25, 25), RR(2, 5) * s, 0, RR(1.5f, 3f));
+            d.life = 0;
+        }
+    }
+
+    void UpdateDebris()
+    {
+        for (int i = debris.Count - 1; i >= 0; i--)
+        {
+            DebrisInfo d = debris[i];
+            d.life -= DT;
+            Rengine.Body b = d.body;
+            if (d.life <= 0 || b.Position.Y > H + 100 || b.World == null)
             {
-                int c = c0 + i;
-                if (c >= 0 && c < N) h[c] = Math.Min(maxH, h[c] + per);
+                world.RemoveBody(b);
+                debris.RemoveAt(i);
+                continue;
+            }
+            bool still = b.Grounded && b.Velocity.LengthSquared < (36 * s) * (36 * s);
+            if (still)
+            {
+                if (!d.resting)
+                {
+                    d.resting = true;
+                    if (d.kind == 0) d.ang = 0;             // sapka dik dursun
+                    if (d.kind == 1 || d.kind == 2 || d.kind == 4) d.ang = (d.ang % 180 + 180) % 180 < 90 ? 0 : 180;
+                }
+                d.angVel = 0;
+                b.Velocity = Vec2.Zero;
+            }
+            else
+            {
+                d.resting = false;
+                d.ang += d.angVel;
+                if (b.Grounded) d.angVel *= 0.5f;
             }
         }
-        else
-        {
-            int c0 = (int)((x - w.rect.Left) / CW);
-            int spread = Math.Max(1, (int)(Math.Sqrt(area) / CW / 2));
-            float per = area / CW / (2 * spread + 1);
-            for (int i = -spread; i <= spread; i++)
-            {
-                int c = c0 + i;
-                if (c >= 0 && c < w.cap.Length) w.cap[c] = Math.Min(maxCap, w.cap[c] + per);
-            }
-        }
-    }
-
-    // destek yuzeyinden kar al (yuvarlanan top icin)
-    float TakeSnow(WinInfo w, float x0, float x1, float amount)
-    {
-        float total = 0;
-        if (w == null)
-        {
-            for (int c = Col(x0); c <= Col(x1); c++) { float tk = Math.Min(h[c], amount); h[c] -= tk; total += tk * CW; }
-        }
-        else
-        {
-            int a = (int)((x0 - w.rect.Left) / CW), b = (int)((x1 - w.rect.Left) / CW);
-            for (int c = Math.Max(0, a); c <= Math.Min(w.cap.Length - 1, b); c++)
-            { float tk = Math.Min(w.cap[c], amount); w.cap[c] -= tk; total += tk * CW; }
-        }
-        return total;
-    }
-
-    void AddChunk(float x, float y, float vx, float vy, float r)
-    {
-        if (chunks.Count > 4000) return;
-        chunks.Add(new Chunk { x = x, y = y, vx = vx, vy = vy, r = Math.Max(1, Math.Min(11, r)), variant = rnd.Next(3) });
     }
 
     // =====================================================================
     //  PENCERELER
     // =====================================================================
     static readonly string[] skipClasses = { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow" };
+
+    // pencerenin ust kenari Rengine'de bir "pervaz" (kar tutan, tek yonlu yuzey)
+    void ResetLedge(WinInfo w)
+    {
+        if (w.ledge != null) pack.RemoveField(w.ledge, false);
+        int n = Math.Max(1, w.rect.Width / CW);
+        w.ledge = pack.CreateLedge(w.rect.Left, w.rect.Top, n * CW, CW, maxCap);
+        w.ledge.Hidden = new bool[w.ledge.Count];
+        w.ledge.Enabled = capsOn && !w.noSnow;
+    }
 
     void PollWindows()
     {
@@ -606,43 +830,51 @@ partial class SnowForm : Form
             if (!wins.TryGetValue(hw, out w))
             {
                 w = new WinInfo { hwnd = hw, rect = rc };
-                w.Reset();
+                ResetLedge(w);
                 wins[hw] = w;
             }
             else if (w.rect != rc)
             {
-                if (IsWindNudge(w.rect, rc)) w.rect = rc;   // ruzgarin ittigi pencere: kar ustunde kalsin
+                if (IsWindNudge(w.rect, rc)) { w.rect = rc; w.ledge.Left = rc.Left; }   // ruzgarin ittigi pencere: kar ustunde kalsin
                 else
                 {
                     DumpSnow(w, rc.X - w.rect.X, rc.Y - w.rect.Y);
                     w.rect = rc;
-                    w.Reset();
+                    ResetLedge(w);
                 }
             }
             w.noSnow = Native.IsZoomed(hw) || rc.Top < 12 || rc.Top > groundY - 30 || rc.Right <= 0 || rc.Left >= W;
+            w.ledge.Enabled = capsOn && !w.noSnow;
             w.seen = true;
             order.Add(w);
         }
         List<IntPtr> gone = new List<IntPtr>();
         foreach (KeyValuePair<IntPtr, WinInfo> kv in wins)
         {
-            if (!kv.Value.seen) { DumpSnow(kv.Value, 0, 0); gone.Add(kv.Key); }
+            if (!kv.Value.seen)
+            {
+                DumpSnow(kv.Value, 0, 0);
+                pack.RemoveField(kv.Value.ledge, false);
+                gone.Add(kv.Key);
+            }
             kv.Value.seen = false;
         }
         foreach (IntPtr g in gone) wins.Remove(g);
 
-        // gorunurluk: bir sutunun ustu daha ustteki bir pencereyle ortulu mu?
+        // gorunurluk: bir sutunun ustu daha ustteki bir pencereyle ortulu mu? (ortulu sutunlar Rengine'de "delik")
         for (int k = 0; k < order.Count; k++)
         {
             WinInfo w = order[k];
             int y = w.rect.Top - 2;
-            for (int i = 0; i < w.cap.Length; i++)
+            float[] cap = w.ledge.Columns;
+            bool[] hid = w.ledge.Hidden;
+            for (int i = 0; i < cap.Length; i++)
             {
                 int x = w.rect.Left + i * CW + CW / 2;
                 bool v = !w.noSnow && x >= 0 && x < W;
                 for (int j = 0; j < k && v; j++)
-                    if (order[j].rect.Contains(x, y) || order[j].rect.Contains(x, y - (int)w.cap[i])) v = false;
-                w.vis[i] = v;
+                    if (order[j].rect.Contains(x, y) || order[j].rect.Contains(x, y - (int)cap[i])) v = false;
+                hid[i] = !v;
             }
         }
         zOrder = order;
@@ -651,39 +883,20 @@ partial class SnowForm : Form
     // pencere oynatildi/kapandi: ustundeki kar ve sarkitlar dusmeye baslar
     void DumpSnow(WinInfo w, int dx, int dy)
     {
+        if (w.ledge == null) return;
         float kvx = Math.Max(-14 * s, Math.Min(14 * s, dx * 0.35f));
         float kvy = dy < 0 ? Math.Max(-12 * s, dy * 0.3f) : 0;
-        for (int i = 0; i < w.cap.Length; i++)
-        {
-            float c = w.cap[i];
-            if (c < 0.6f * s) continue;
-            float x = w.rect.Left + i * CW + CW / 2f;
-            float area = c * CW;
-            // buyuk sutunlari 2 parcaya bol
-            int parts = c > 14 * s ? 2 : 1;
-            for (int p = 0; p < parts; p++)
-            {
-                float r = (float)Math.Sqrt(area / parts / Math.PI) * 1.15f;
-                AddChunk(x + RR(-2, 2), w.rect.Top - c * (p + 0.5f) / parts, kvx * RR(0.6f, 1.2f) + RR(-0.6f, 0.6f) * s, kvy * RR(0.5f, 1.1f) + RR(-1, 0.5f) * s, r);
-            }
-        }
-        foreach (Icicle ic in w.icicles)
-        {
-            if (ic.len < 4 * s) continue;
-            debris.Add(new Debris
-            {
-                kind = 4, x = w.rect.Left + ic.off, y = w.rect.Top + ic.len / 2, vx = kvx * 0.8f, vy = kvy * 0.5f,
-                ang = 0, angVel = RR(-0.05f, 0.05f), size = ic.len, w = ic.w, life = 20
-            });
-        }
+        w.ledge.Velocity = new Vec2(kvx * 30, kvy * 30);
+        pack.Dump(w.ledge);          // kar parcalari + sarkitlar (Dumping olayi) duser
+        w.ledge.Velocity = Vec2.Zero;
     }
 
     // =====================================================================
-    //  SIMULASYON
+    //  SIMULASYON (her kare: uygulama mantigi + Rengine adimi)
     // =====================================================================
     void Step()
     {
-        float dt = 1f / 30f;
+        float dt = DT;
         t += dt; tick++;
         if (blizzard > 0) blizzard -= dt;
         bool storm = blizzard > 0;
@@ -694,13 +907,21 @@ partial class SnowForm : Form
         float gust = (float)(Math.Sin(t * 0.13) * 0.6 + Math.Sin(t * 0.71 + 2) * 0.25 + Math.Sin(t * 1.9) * 0.1);
         float wind = WeatherWind(gust * s) + (storm ? 3.8f * s * (float)Math.Sin(t * 0.37 + 1) : 0);
         WeatherTick();
+        ApplyEngineWeather(storm, wind);
+        ground.BaseY = groundY;
 
-        SpawnFlakes(storm);
-        UpdateFlakes(wind);
-        UpdateGroundAndCaps();
         UpdateVehicles();
-        UpdateBodies();
-        UpdateChunks();
+        if (balls.Held != null)
+        {
+            Point mp = PointToClient(Cursor.Position);
+            balls.DragTo(new Vec2(mp.X, mp.Y), dt);
+        }
+
+        UpdateExtrasPre(dt);
+        world.Step(dt);
+        UpdateExtrasPost(dt);
+
+        UpdateSnowmen();
         UpdateDebris();
 
         for (int i = msgs.Count - 1; i >= 0; i--)
@@ -722,139 +943,27 @@ partial class SnowForm : Form
         }
     }
 
-    void SpawnFlakes(bool storm)
+    // uygulamanin hava durumu (Auto / elle / firtina) -> Rengine hava sistemi
+    void ApplyEngineWeather(bool storm, float windPxPerTick)
     {
-        float k;
-        if (autoMode)
-        {
-            if (wxSnow <= 0 && !storm) return;
-            k = (W / 1920f) * (storm ? 5f : Math.Max(0.15f, wxSnow) * snowAmount);
-        }
-        else
-        {
-            if (!snowing && !storm) return;
-            k = (W / 1920f) * (storm ? 5f : snowAmount);
-        }
-        k *= quality;
-        SpawnLayer(0, 1.3f * k);
-        SpawnLayer(1, 1.6f * k);
-        SpawnLayer(2, 0.28f * k);
-    }
+        float snowI;
+        if (storm) snowI = 5f;
+        else if (autoMode) snowI = wxSnow > 0 ? Math.Max(0.15f, wxSnow) * snowAmount : 0;
+        else snowI = snowing ? snowAmount : 0;
 
-    void SpawnLayer(int layer, float rate)
-    {
-        int count = (int)rate + (R01() < rate - (int)rate ? 1 : 0);
-        for (int i = 0; i < count && flakes.Count < 3500 * quality; i++)
-        {
-            Flake f = new Flake();
-            f.layer = layer;
-            f.x = R01() * (W + 500 * s) - 250 * s;
-            f.y = -30 * s;
-            f.phase = R01() * 6.28f;
-            f.rot = R01() * 60;
-            f.rotSpd = RR(-1.5f, 1.5f);
-            if (layer == 0) { f.kind = rnd.Next(2); f.vy = RR(0.5f, 0.9f) * s; f.swayA = 0.25f * s; f.swayF = RR(0.6f, 1.2f); }
-            else if (layer == 1)
-            {
-                int[] ks = { 2, 3, 4, 2, 3, 5, 6, 8 };
-                f.kind = ks[rnd.Next(ks.Length)];
-                f.vy = RR(1.1f, 1.9f) * s; f.swayA = RR(0.3f, 0.8f) * s; f.swayF = RR(0.8f, 1.8f);
-            }
-            else
-            {
-                int[] ks = { 6, 7, 9, 10, 11, 7 };
-                f.kind = ks[rnd.Next(ks.Length)];
-                f.vy = RR(1.8f, 2.8f) * s; f.swayA = RR(0.6f, 1.4f) * s; f.swayF = RR(0.6f, 1.3f);
-                f.rotSpd = RR(-3, 3);
-            }
-            if (blizzard > 0) f.vy *= 1.6f;
-            flakes.Add(f);
-        }
-    }
-
-    void UpdateFlakes(float wind)
-    {
-        for (int i = flakes.Count - 1; i >= 0; i--)
-        {
-            Flake f = flakes[i];
-            float py = f.y;
-            float lw = f.layer == 0 ? 0.5f : (f.layer == 1 ? 0.85f : 1.2f);
-            f.x += wind * lw + (float)Math.Sin(t * f.swayF + f.phase) * f.swayA;
-            f.y += f.vy * (1 + 0.15f * (float)Math.Sin(t * 2.3 + f.phase));
-            f.rot += f.rotSpd;
-            if (f.x < -300 * s || f.x > W + 300 * s || f.y > H) { flakes.RemoveAt(i); continue; }
-            if (f.layer == 0) { if (f.y > groundY - h[Col(f.x)] * 0.5f) flakes.RemoveAt(i); continue; }
-            if (f.x < 0 || f.x >= W) continue;
-
-            float surf; WinInfo w;
-            if (FindSupport(f.x, py, f.y, 0, out surf, out w))
-            {
-                float dep = flakeDeposit[f.kind];
-                if (w == null) { int c = Col(f.x); if (h[c] < maxH) h[c] += dep; }
-                else
-                {
-                    int c = (int)((f.x - w.rect.Left) / CW);
-                    if (c >= 0 && c < w.cap.Length && w.cap[c] < maxCap) w.cap[c] += dep;
-                }
-                flakes.RemoveAt(i);
-            }
-        }
-    }
-
-    void UpdateGroundAndCaps()
-    {
-        // kar yagmiyorsa cok ince tabakalar yavasca kaybolur (cizgi gibi kalmasin)
-        bool falling = blizzard > 0 || (autoMode ? wxSnow > 0 : snowing);
-        if (!falling)
-            for (int i = 0; i < N; i++) if (h[i] > 0 && h[i] < 3 * s) h[i] = Math.Max(0, h[i] - 0.004f * s);
-        float repose = 2.2f * s;
-        for (int pass = 0; pass < 2; pass++)
-            for (int i = 0; i < N - 1; i++)
-            {
-                float d = h[i] - h[i + 1];
-                if (d > repose) { float m = (d - repose) * 0.3f; h[i] -= m; h[i + 1] += m; }
-                else if (d < -repose) { float m = (-d - repose) * 0.3f; h[i] += m; h[i + 1] -= m; }
-            }
-
-        float crepose = 2.6f * s;
-        foreach (WinInfo w in zOrder)
-        {
-            if (w.noSnow) continue;
-            float[] c = w.cap;
-            int n = c.Length;
-            for (int i = 0; i < n - 1; i++)
-            {
-                float d = c[i] - c[i + 1];
-                if (d > crepose) { float m = (d - crepose) * 0.3f; c[i] -= m; c[i + 1] += m; }
-                else if (d < -crepose) { float m = (-d - crepose) * 0.3f; c[i] += m; c[i + 1] -= m; }
-            }
-            // kenarlara dogru yuvarlak bitis; fazlasi kenardan kayip duser
-            for (int i = 0; i < n; i++)
-            {
-                int e = Math.Min(i, n - 1 - i);
-                float lim = 1.5f * s + 1.9f * s * e;
-                if (c[i] > lim)
-                {
-                    float ex = (c[i] - lim) * CW;
-                    c[i] = lim;
-                    if (i < n / 2) w.spillL += ex; else w.spillR += ex;
-                }
-            }
-            float thr = 90 * s * s;
-            if (w.spillL > thr) { if (w.vis[0]) AddChunk(w.rect.Left - 3 * s, w.rect.Top - 3 * s, RR(-1.2f, -0.3f) * s, 0, (float)Math.Sqrt(w.spillL / Math.PI)); w.spillL = 0; }
-            if (w.spillR > thr) { if (w.vis[n - 1]) AddChunk(w.rect.Left + n * CW + 3 * s, w.rect.Top - 3 * s, RR(0.3f, 1.2f) * s, 0, (float)Math.Sqrt(w.spillR / Math.PI)); w.spillR = 0; }
-
-            // buz sarkitlari
-            float avg = 0; for (int i = 0; i < n; i++) avg += c[i]; avg /= n;
-            if (iciclesOn && avg > 6 * s && w.icicles.Count < n / 22 && R01() < 0.006f)
-            {
-                int i = 2 + rnd.Next(Math.Max(1, n - 4));
-                if (i < n && w.vis[i] && c[i] > 4 * s)
-                    w.icicles.Add(new Icicle { off = i * CW + CW / 2f, len = 1 * s, maxLen = RR(10, 55) * s, w = RR(4, 9) * s });
-            }
-            if (avg > 3 * s)
-                foreach (Icicle ic in w.icicles) if (ic.len < ic.maxLen) ic.len += 0.04f * s;
-        }
+        WeatherState ws = new WeatherState();
+        ws.Snow = snowI;
+        ws.Rain = EffRain();
+        ws.Hail = EffHail();
+        ws.Thunder = wxThunder;
+        ws.TemperatureC = float.IsNaN(wxTemp) ? -2f : wxTemp;
+        float wx = windPxPerTick * 30;
+        ws.WindKmh = Math.Abs(wx) / weatherSys.WindUnitsPerKmh;
+        ws.WindFromDeg = wx >= 0 ? 270 : 90;
+        ws.WmoCode = -1;
+        ws.Description = wxDesc;
+        weatherSys.Set(ws, true);
+        precip.IntensityScale = quality;
     }
 
     void UpdateVehicles()
@@ -876,33 +985,29 @@ partial class SnowForm : Form
             float baseY = Ground(Math.Max(0, Math.Min(W - 1, v.x)));
 
             // araclar kartopu ve parcalari iter / firlatir
-            foreach (Body b in bodies)
+            foreach (Snowball sb in balls.Balls)
             {
-                if (b.held) continue;
-                if (b.y + b.r < baseY - (v.kind == 0 ? 70 : 60) * s) continue;
-                float rel = (b.x - front) * v.dir;
-                if (rel < b.r && rel > -b.r - 40 * s && (b.x - v.x) * v.dir > 0)
+                if (sb.Held) continue;
+                Rengine.Body b = sb.Body;
+                float r = b.Radius;
+                if (b.Position.Y + r < baseY - (v.kind == 0 ? 70 : 60) * s) continue;
+                float rel = (b.Position.X - front) * v.dir;
+                if (rel < r && rel > -r - 40 * s && (b.Position.X - v.x) * v.dir > 0)
                 {
-                    if (v.kind == 0)
-                    {
-                        b.x = front + v.dir * b.r;
-                        b.px = b.x - v.dir * v.speed * 1.7f;
-                        b.py = b.y + 3.5f * s;
-                    }
-                    else
-                    {
-                        b.x = front + v.dir * b.r;
-                        b.px = b.x - v.dir * 11 * s;
-                        b.py = b.y + 9 * s;
-                    }
+                    b.Position = new Vec2(front + v.dir * r, b.Position.Y);
+                    if (v.kind == 0) b.Velocity = new Vec2(v.dir * v.speed * 1.7f * 30, -3.5f * s * 30);
+                    else b.Velocity = new Vec2(v.dir * 11 * s * 30, -9 * s * 30);
                 }
             }
-            foreach (Debris d in debris)
+            foreach (DebrisInfo d in debris)
             {
-                float rel = (d.x - front) * v.dir;
-                if (rel < 6 * s && rel > -30 * s && d.y > baseY - 60 * s)
+                Rengine.Body b = d.body;
+                float rel = (b.Position.X - front) * v.dir;
+                if (rel < 6 * s && rel > -30 * s && b.Position.Y > baseY - 60 * s)
                 {
-                    d.x = front + v.dir * 6 * s; d.vx = v.dir * (v.speed + 3 * s); d.vy = -4 * s; d.angVel = RR(-0.3f, 0.3f); d.resting = false;
+                    b.Position = new Vec2(front + v.dir * 6 * s, b.Position.Y);
+                    b.Velocity = new Vec2(v.dir * (v.speed + 3 * s) * 30, -4 * s * 30);
+                    d.angVel = RR(-0.3f, 0.3f); d.resting = false;
                 }
             }
 
@@ -914,212 +1019,21 @@ partial class SnowForm : Form
         }
     }
 
-    // ---------------- RAGDOLL / FIZIK ----------------
-    readonly List<Body> toShatter = new List<Body>();
-    readonly List<Joint> toBreak = new List<Joint>();
-
-    void UpdateBodies()
+    // kardan adamin sallanan sapkasi ve kollari (sadece gorunus)
+    void UpdateSnowmen()
     {
-        toShatter.Clear(); toBreak.Clear();
-        Point mp = PointToClient(Cursor.Position);
-
-        // 1) Verlet entegrasyonu / tutulan top
-        foreach (Body b in bodies)
+        foreach (Snowman sm in snowmen.Snowmen)
         {
-            float vx = b.x - b.px, vy = b.y - b.py;
-            b.px = b.x; b.py = b.y;
-            if (b.held)
-            {
-                float nx = Math.Max(b.r, Math.Min(W - b.r, mp.X));
-                float ny = mp.Y;
-                float sink = Math.Min(b.r * 0.12f, 4 * s);
-                float surf; WinInfo w;
-                if (FindSupport(nx, b.y + b.r - sink, ny + b.r - sink, 8 * s, out surf, out w))
-                {
-                    if (ny > surf - b.r + sink) ny = surf - b.r + sink;
-                    float dx = nx - b.x;
-                    if (Math.Abs(dx) > 0.5f)
-                    {
-                        // yuvarlanarak buyu
-                        b.rot += dx / b.r;
-                        float take = Math.Min(Math.Abs(dx) * 0.18f, 8 * s);
-                        float got = TakeSnow(w, nx - b.r * 0.6f, nx + b.r * 0.6f, take);
-                        b.r = Math.Min(85 * s, (float)Math.Sqrt(b.r * b.r + got * 1.1f / Math.PI));
-                        if (FindSupport(nx, ny + b.r - sink - 2 * s, ny + b.r + 10 * s, 12 * s, out surf, out w))
-                            ny = Math.Min(ny, surf - b.r + sink);
-                    }
-                }
-                b.x = nx; b.y = ny;
-                b.throwVx = b.throwVx * 0.5f + (b.x - b.px) * 0.5f;
-                b.throwVy = b.throwVy * 0.5f + (b.y - b.py) * 0.5f;
-                continue;
-            }
-            vx *= 0.996f; vy *= 0.996f;
-            b.x += vx; b.y += vy + G;
+            SnowmanLook b = sm.UserData as SnowmanLook;
+            if (b == null) continue;
+            float hvx = sm.Head.Body.Velocity.X / 30f, bvx = sm.Middle.Body.Velocity.X / 30f;
+            float ha = hvx - b.lastVx; b.lastVx = hvx;
+            b.hatVel += -0.12f * b.hatAng - ha * 2.2f; b.hatVel *= 0.9f; b.hatAng += b.hatVel;
+            b.armVel += -0.1f * b.armAng - bvx * 0.35f; b.armVel *= 0.88f; b.armAng += b.armVel;
+            b.hatAng = Math.Max(-35, Math.Min(35, b.hatAng));
+            b.armAng = Math.Max(-40, Math.Min(40, b.armAng));
+            if (b.hatSnow < 0.22f) b.hatSnow += 0.0004f * (blizzard > 0 ? 4 : 1);
         }
-
-        // 2) zemin / pencere ustu / duvarlar
-        foreach (Body b in bodies) if (!b.held) Support(b, true);
-
-        // 3) top-top carpismasi, kisitlar (3 tekrar)
-        for (int it = 0; it < 3; it++)
-        {
-            for (int i = 0; i < bodies.Count; i++)
-                for (int j = i + 1; j < bodies.Count; j++)
-                    Collide(bodies[i], bodies[j], it == 0);
-            foreach (Joint jt in joints) SolveJoint(jt);
-            foreach (Body b in bodies) if (!b.held) Support(b, false);
-        }
-        // eklem sonumleme
-        foreach (Joint jt in joints)
-        {
-            float wa, wb; Weights(jt.a, jt.b, out wa, out wb);
-            float rvx = (jt.b.x - jt.b.px) - (jt.a.x - jt.a.px);
-            float rvy = (jt.b.y - jt.b.py) - (jt.a.y - jt.a.py);
-            jt.b.px += rvx * 0.12f * wb; jt.b.py += rvy * 0.12f * wb;
-            jt.a.px -= rvx * 0.12f * wa; jt.a.py -= rvy * 0.12f * wa;
-        }
-
-        foreach (Joint jt in toBreak) BreakJoint(jt);
-        foreach (Body b in toShatter) if (bodies.Contains(b)) Shatter(b);
-
-        // 4) kardan adam olustu mu? + ikincil hareket (sapka, kollar)
-        foreach (Body b in bodies)
-        {
-            if (b.below != null) continue;
-            int n = CountUp(b);
-            if (n == 3)
-            {
-                List<Body> ch = Chain(b);
-                bool big = ch[0].r >= 22 * s && ch[1].r >= 22 * s && ch[2].r >= 22 * s;
-                if (big && !b.snowman)
-                {
-                    b.snowman = true; b.hatSnow = 0;
-                    if (snowmanStorm) StartBlizzard(16);
-                    Say("Kardan adam! Kar fırtınası başladı!", b.x, ch[2].y - ch[2].r * 2.6f);
-                }
-                else if (!big && !b.hinted)
-                {
-                    b.hinted = true;
-                    Say("Daha büyük kartopları lazım!", b.x, ch[2].y - ch[2].r - 30 * s);
-                }
-                if (b.snowman)
-                {
-                    float hvx = ch[2].x - ch[2].px, bvx = ch[1].x - ch[1].px;
-                    float ha = hvx - b.lastVx; b.lastVx = hvx;
-                    b.hatVel += -0.12f * b.hatAng - ha * 2.2f; b.hatVel *= 0.9f; b.hatAng += b.hatVel;
-                    b.armVel += -0.1f * b.armAng - bvx * 0.35f; b.armVel *= 0.88f; b.armAng += b.armVel;
-                    b.hatAng = Math.Max(-35, Math.Min(35, b.hatAng));
-                    b.armAng = Math.Max(-40, Math.Min(40, b.armAng));
-                    if (b.hatSnow < 0.22f) b.hatSnow += 0.0004f * (blizzard > 0 ? 4 : 1);
-                }
-            }
-            else { b.hinted = false; }
-        }
-    }
-
-    void Weights(Body a, Body b, out float wa, out float wb)
-    {
-        if (a.held && b.held) { wa = wb = 0; return; }
-        if (a.held) { wa = 0; wb = 1; return; }
-        if (b.held) { wa = 1; wb = 0; return; }
-        float ma = a.Mass, mb = b.Mass;
-        wa = mb / (ma + mb); wb = ma / (ma + mb);
-    }
-
-    void Support(Body b, bool impact)
-    {
-        // duvarlar
-        if (b.x < b.r) { float vx = b.x - b.px; b.x = b.r; b.px = b.x + vx * 0.4f; }
-        if (b.x > W - b.r) { float vx = b.x - b.px; b.x = W - b.r; b.px = b.x + vx * 0.4f; }
-
-        float sink = Math.Min(b.r * 0.12f, 4 * s);
-        float surf; WinInfo w;
-        bool hit = FindSupport(b.x, b.py + b.r - sink, b.y + b.r - sink, 7 * s, out surf, out w);
-        if (!hit) { if (impact) b.grounded = false; return; }
-        float vy = b.y - b.py;
-        b.y = surf - b.r + sink;
-        b.supY = surf;
-        if (impact)
-        {
-            if (vy > shatterV && b.below == null) { toShatter.Add(b); return; }
-            float vx = b.x - b.px;
-            b.py = b.y + Math.Max(0, vy) * 0.12f;     // kucuk sekme
-            float fr = b.above != null ? 0.75f : 0.93f;
-            vx *= fr;
-            if (w == null && b.above == null)
-            {
-                // egimden asagi yuvarlan
-                float hl = Ground(b.x - b.r * 0.5f), hr = Ground(b.x + b.r * 0.5f);
-                vx += (hr - hl) * 0.015f;
-            }
-            b.px = b.x - vx;
-            b.rot += vx / b.r;
-            b.grounded = true;
-        }
-    }
-
-    void Collide(Body a, Body b, bool first)
-    {
-        if ((a.above != null && a.above.b == b) || (b.above != null && b.above.b == a)) return;
-        float dx = b.x - a.x, dy = b.y - a.y;
-        float min = a.r + b.r;
-        float d2 = dx * dx + dy * dy;
-        if (d2 >= min * min || d2 < 0.0001f) return;
-        float d = (float)Math.Sqrt(d2);
-        float nx = dx / d, ny = dy / d;
-        float ov = min - d;
-        float wa, wb; Weights(a, b, out wa, out wb);
-
-        float rvx = (b.x - b.px) - (a.x - a.px), rvy = (b.y - b.py) - (a.y - a.py);
-        float vn = rvx * nx + rvy * ny;
-
-        // asiri ic ice gecme patlama gibi hiza donusmesin: duzeltmeyi sinirla,
-        // ve cogunu konum gecmisine de uygula (hiz olarak birikmesin)
-        ov = Math.Min(ov, 4 * s);
-        a.x -= nx * ov * wa; a.y -= ny * ov * wa;
-        b.x += nx * ov * wb; b.y += ny * ov * wb;
-        a.px -= nx * ov * wa * 0.6f; a.py -= ny * ov * wa * 0.6f;
-        b.px += nx * ov * wb * 0.6f; b.py += ny * ov * wb * 0.6f;
-
-        if (!first) return;
-        if (vn < -shatterV * 1.15f)
-        {
-            float sa = Math.Abs(a.x - a.px) + Math.Abs(a.y - a.py), sb = Math.Abs(b.x - b.px) + Math.Abs(b.y - b.py);
-            Body victim = sa > sb ? a : b;
-            if (!victim.held) toShatter.Add(victim);
-            return;
-        }
-        // ust uste oturdu mu -> eklem kur
-        Body upper = a.y < b.y ? a : b, lower = upper == a ? b : a;
-        if (upper.held || lower.held) return;
-        if (Math.Abs(nx) < 0.55f && Math.Abs(vn) < 6 * s && lower.above == null && upper.below == null
-            && CountDown(lower) + CountUp(upper) <= 3)
-            Join(lower, upper);
-    }
-
-    void SolveJoint(Joint jt)
-    {
-        Body a = jt.a, b = jt.b;
-        float off = (a.r + b.r) * 0.78f;
-        float dx = a.x - b.x, dy = (a.y - off) - b.y;
-        float dist = (float)Math.Sqrt(dx * dx + dy * dy);
-        if (dist > b.r * 0.7f + 5 * s) { if (!toBreak.Contains(jt)) toBreak.Add(jt); return; }
-        float wa, wb; Weights(a, b, out wa, out wb);
-        const float k = 0.35f;
-        b.x += dx * k * wb; b.y += dy * k * wb;
-        a.x -= dx * k * wa; a.y -= dy * k * wa;
-    }
-
-    void BreakJoint(Joint jt)
-    {
-        if (!joints.Contains(jt)) return;
-        Body baseB = ChainBase(jt.a);
-        if (baseB.snowman) PopAccessories(baseB);
-        joints.Remove(jt);
-        jt.a.above = null; jt.b.below = null;
-        // ustteki kopan parcaya hafif bir itki
-        jt.b.px -= RR(-1.5f, 1.5f) * s;
     }
 
     static PointF Rot(float cx, float cy, float deg, float lx, float ly)
@@ -1129,145 +1043,42 @@ partial class SnowForm : Form
         return new PointF(cx + lx * c - ly * sn, cy + lx * sn + ly * c);
     }
 
-    void PopAccessories(Body baseB)
+    // kardan adam dagildi: sapka, kollar, havuc ve komurler etrafa sacilir
+    void PopAccessories(Snowman sm)
     {
-        baseB.snowman = false;
-        List<Body> ch = Chain(baseB);
-        if (ch.Count < 3) return;
-        Body mid = ch[1], head = ch[2];
-        float r = head.r, R = mid.r;
-        float tb = TiltDeg(ch[0], mid), th = TiltDeg(mid, head);
-        float hvx = head.x - head.px, hvy = head.y - head.py;
+        SnowmanLook L = sm.UserData as SnowmanLook;
+        float hatAng = L != null ? L.hatAng : 0;
+        Snowball mid = sm.Middle, head = sm.Head;
+        float r = head.Radius, R = mid.Radius;
+        float tb = TiltDeg(sm.Bottom, mid), th = TiltDeg(mid, head);
+        float hx = head.Position.X, hy = head.Position.Y, mx = mid.Position.X, my = mid.Position.Y;
+        float hvx = head.Body.Velocity.X / 30, hvy = head.Body.Velocity.Y / 30;
 
-        PointF hp = Rot(head.x, head.y, th, 0, -1.35f * r);
-        debris.Add(new Debris { kind = 0, x = hp.X, y = hp.Y, vx = hvx + RR(-3, 3) * s, vy = hvy - RR(4, 8) * s, ang = th + baseB.hatAng, angVel = RR(-12, 12), size = r, life = 40 });
+        PointF hp = Rot(hx, hy, th, 0, -1.35f * r);
+        SpawnDebris(0, hp.X, hp.Y, hvx + RR(-3, 3) * s, hvy - RR(4, 8) * s, th + hatAng, RR(-12, 12), r, 0, 40);
         for (int side = -1; side <= 1; side += 2)
         {
-            PointF ap = Rot(mid.x, mid.y, tb, side * 1.25f * R, -0.6f * R);
-            debris.Add(new Debris { kind = 1, x = ap.X, y = ap.Y, vx = side * RR(2, 5) * s, vy = -RR(3, 7) * s, ang = side * -30, angVel = RR(-15, 15), size = R * 1.2f, life = 40 });
+            PointF ap = Rot(mx, my, tb, side * 1.25f * R, -0.6f * R);
+            SpawnDebris(1, ap.X, ap.Y, side * RR(2, 5) * s, -RR(3, 7) * s, side * -30, RR(-15, 15), R * 1.2f, 0, 40);
         }
-        PointF np = Rot(head.x, head.y, th, 0.4f * r, 0.05f * r);
-        debris.Add(new Debris { kind = 2, x = np.X, y = np.Y, vx = RR(-3, 3) * s, vy = -RR(3, 6) * s, ang = th, angVel = RR(-20, 20), size = r * 0.85f, life = 40 });
+        PointF np = Rot(hx, hy, th, 0.4f * r, 0.05f * r);
+        SpawnDebris(2, np.X, np.Y, RR(-3, 3) * s, -RR(3, 6) * s, th, RR(-20, 20), r * 0.85f, 0, 40);
         for (int k = 0; k < 7; k++)
         {
-            PointF cp = Rot(head.x, head.y, th, RR(-0.4f, 0.4f) * r, RR(-0.2f, 0.4f) * r);
-            debris.Add(new Debris { kind = 3, x = cp.X, y = cp.Y, vx = RR(-4, 4) * s, vy = -RR(2, 6) * s, size = Math.Max(3, r * 0.13f), life = 40 });
+            PointF cp = Rot(hx, hy, th, RR(-0.4f, 0.4f) * r, RR(-0.2f, 0.4f) * r);
+            SpawnDebris(3, cp.X, cp.Y, RR(-4, 4) * s, -RR(2, 6) * s, 0, 0, Math.Max(3, r * 0.13f), 0, 40);
         }
         for (int k = -1; k <= 1; k++)
         {
-            PointF cp = Rot(mid.x, mid.y, tb, 0, k * 0.38f * R);
-            debris.Add(new Debris { kind = 3, x = cp.X, y = cp.Y, vx = RR(-4, 4) * s, vy = -RR(2, 6) * s, size = Math.Max(4, R * 0.16f), life = 40 });
+            PointF cp = Rot(mx, my, tb, 0, k * 0.38f * R);
+            SpawnDebris(3, cp.X, cp.Y, RR(-4, 4) * s, -RR(2, 6) * s, 0, 0, Math.Max(4, R * 0.16f), 0, 40);
         }
-        Say("Pat!", head.x, head.y - head.r * 2);
+        Say("Pat!", hx, hy - r * 2);
     }
 
-    void Shatter(Body b)
+    static float TiltDeg(Snowball lower, Snowball upper)
     {
-        if (b.below != null) BreakJoint(b.below);
-        if (b.above != null) BreakJoint(b.above);
-        if (held == b) held = null;
-        bodies.Remove(b);
-
-        float vx = b.x - b.px;
-        float area = (float)Math.PI * b.r * b.r;
-        // kismen yere yapis, gerisi parcalara ayrilsin
-        float surf; WinInfo w;
-        if (FindSupport(b.x, b.y, b.y + b.r + 20 * s, 30 * s, out surf, out w)) Deposit(w, b.x, area * 0.3f);
-        float rest = area * 0.7f;
-        while (rest > 0 && chunks.Count < 4000)
-        {
-            float cr = RR(1.5f, Math.Max(2f, Math.Min(9, b.r / 3.2f / s))) * s;
-            rest -= (float)Math.PI * cr * cr;
-            double a = R01() * Math.PI * 2;
-            float dist = R01() * b.r * 0.85f;
-            float ox = (float)Math.Cos(a) * dist, oy = (float)Math.Sin(a) * dist;
-            float sp = RR(1.5f, 6f) * s * (1 + b.r / (60 * s));
-            AddChunk(b.x + ox, Math.Min(b.y + oy, b.y + b.r * 0.3f), (float)Math.Cos(a) * sp + vx * 0.4f, -Math.Abs((float)Math.Sin(a)) * sp * 1.1f - 1.5f * s, cr);
-        }
-    }
-
-    void UpdateChunks()
-    {
-        for (int i = chunks.Count - 1; i >= 0; i--)
-        {
-            Chunk c = chunks[i];
-            float py = c.y;
-            c.vx *= 0.99f;
-            c.vy += G * 0.95f;
-            c.x += c.vx; c.y += c.vy;
-            if (c.x < -50 || c.x > W + 50 || c.y > H + 50) { chunks.RemoveAt(i); continue; }
-            if (c.x < 0 || c.x >= W) continue;
-            float surf; WinInfo w;
-            if (c.vy > 0 && FindSupport(c.x, py + c.r * 0.4f, c.y + c.r * 0.4f, 0, out surf, out w))
-            {
-                Deposit(w, c.x, (float)Math.PI * c.r * c.r * 0.9f);
-                chunks.RemoveAt(i);
-            }
-        }
-    }
-
-    void UpdateDebris()
-    {
-        for (int i = debris.Count - 1; i >= 0; i--)
-        {
-            Debris d = debris[i];
-            d.life -= 1f / 30f;
-            if (d.life <= 0 || d.y > H + 100) { debris.RemoveAt(i); continue; }
-            if (d.resting)
-            {
-                // altindaki destek gitti mi?
-                float s2; WinInfo w2;
-                if (!FindSupport(d.x, d.y, d.y + HalfExt(d) + 4 * s, 6 * s, out s2, out w2)) d.resting = false;
-                else continue;
-            }
-            float py = d.y;
-            d.vy += G; d.vx *= 0.995f;
-            d.x += d.vx; d.y += d.vy; d.ang += d.angVel;
-            if (d.x < 0) { d.x = 0; d.vx = -d.vx * 0.4f; }
-            if (d.x > W - 1) { d.x = W - 1; d.vx = -d.vx * 0.4f; }
-            float he = HalfExt(d);
-            float surf; WinInfo w;
-            if (d.vy > 0 && FindSupport(d.x, py + he, d.y + he, 4 * s, out surf, out w))
-            {
-                float imp = d.vy;
-                if ((d.kind == 4 && imp > 6 * s) || (d.kind == 5 && imp > 4 * s && d.life > 2))
-                {
-                    // buz kirilir
-                    int nshard = d.kind == 4 ? 5 + (int)(d.size / (8 * s)) : 0;
-                    for (int k = 0; k < nshard; k++)
-                        debris.Add(new Debris { kind = 5, x = d.x + RR(-4, 4) * s, y = surf - 3 * s, vx = RR(-4, 4) * s, vy = -RR(2, 6) * s, ang = R01() * 360, angVel = RR(-25, 25), size = RR(2, 5) * s, life = RR(1.5f, 3f) });
-                    debris.RemoveAt(i);
-                    continue;
-                }
-                d.y = surf - he + 2 * s;
-                d.vy = -imp * 0.3f;
-                d.vx *= 0.6f;
-                d.angVel *= 0.5f;
-                if (Math.Abs(d.vy) < 1.2f * s && Math.Abs(d.vx) < 0.4f * s)
-                {
-                    d.vy = 0; d.vx = 0; d.angVel = 0; d.resting = true;
-                    if (d.kind == 0) d.ang = 0;             // sapka dik dursun
-                    if (d.kind == 1 || d.kind == 2 || d.kind == 4) d.ang = (d.ang % 180 + 180) % 180 < 90 ? 0 : 180;
-                }
-            }
-        }
-    }
-
-    float HalfExt(Debris d)
-    {
-        switch (d.kind)
-        {
-            case 0: return d.size * 0.62f;
-            case 1: return 3 * s;
-            case 2: return d.size * 0.14f;
-            case 4: return d.resting ? d.w * 0.5f : d.size * 0.5f;
-            default: return d.size * 0.5f;
-        }
-    }
-
-    static float TiltDeg(Body lower, Body upper)
-    {
-        return (float)(Math.Atan2(upper.x - lower.x, lower.y - upper.y) * 180 / Math.PI);
+        return (float)(Math.Atan2(upper.Position.X - lower.Position.X, lower.Position.Y - upper.Position.Y) * 180 / Math.PI);
     }
 
     // =====================================================================
@@ -1276,63 +1087,51 @@ partial class SnowForm : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        for (int i = bodies.Count - 1; i >= 0; i--)
+        if (traceFile != null) return;   // tani modunda fareye tepki verme
+        Snowball hit = balls.BallAt(new Vec2(e.X, e.Y));
+        if (hit != null)
         {
-            Body b = bodies[i];
-            float dx = e.X - b.x, dy = e.Y - b.y;
-            if (dx * dx + dy * dy > b.r * b.r) continue;
-            if (e.Button == MouseButtons.Right)
-            {
-                b.px = b.x; b.py = b.y - 2 * s;
-                Shatter(b);
-                return;
-            }
-            if (e.Button == MouseButtons.Left)
-            {
-                held = b; b.held = true; b.throwVx = b.throwVy = 0;
-                return;
-            }
+            if (e.Button == MouseButtons.Right) { balls.Shatter(hit); return; }
+            if (e.Button == MouseButtons.Left) { balls.Grab(hit); return; }
         }
+        if (e.Button == MouseButtons.Right) { TryStartShovel(e); return; }
         if (e.Button != MouseButtons.Left) return;
 
         // pencere ustundeki kar
         foreach (WinInfo w in zOrder)
         {
             if (w.noSnow || !capsOn) continue;
+            HeightField f = w.ledge;
             int i = (e.X - w.rect.Left) / CW;
-            if (e.X < w.rect.Left || i < 0 || i >= w.cap.Length || !w.vis[i]) continue;
-            if (w.cap[i] > 4 * s && e.Y >= w.rect.Top - w.cap[i] - 6 * s && e.Y <= w.rect.Top + 3)
+            if (e.X < w.rect.Left || i < 0 || i >= f.Count || f.IsHidden(i)) continue;
+            float cap = f.Columns[i];
+            if (cap > 4 * s && e.Y >= w.rect.Top - cap - 6 * s && e.Y <= w.rect.Top + 3)
             {
-                TakeSnow(w, e.X - 8 * s, e.X + 8 * s, 2.5f * s);
-                StartHeld(e.X, w.rect.Top - w.cap[i] - 7 * s);
+                f.TakeArea(e.X, 8 * s, 2.5f * s * 16 * s);
+                StartHeld(e.X, w.rect.Top - f.Columns[i] - 7 * s);
                 return;
             }
         }
         int c = Col(e.X);
         if (h[c] > 5 * s && e.Y >= groundY - h[c] - 6 * s && e.Y <= groundY + 4)
         {
-            TakeSnow(null, e.X - 8 * s, e.X + 8 * s, 2.5f * s);
+            ground.TakeArea(e.X, 8 * s, 2.5f * s * 16 * s);
             StartHeld(e.X, Ground(e.X) - 7 * s);
         }
     }
 
     void StartHeld(float x, float y)
     {
-        Body b = NewBall(x, y, 7 * s);
-        b.held = true;
-        held = b;
+        Snowball b = NewBall(x, y, 7 * s);
+        balls.Grab(b);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (held == null || e.Button != MouseButtons.Left) return;
-        Body b = held;
-        held = null;
-        b.held = false;
-        float max = 45 * s;
-        float vx = Math.Max(-max, Math.Min(max, b.throwVx)), vy = Math.Max(-max, Math.Min(max, b.throwVy));
-        b.px = b.x - vx; b.py = b.y - vy;
+        if (e.Button == MouseButtons.Right) shoveling = false;
+        if (balls.Held == null || e.Button != MouseButtons.Left) return;
+        balls.Release(true);
     }
 
     // =====================================================================
@@ -1351,30 +1150,42 @@ partial class SnowForm : Form
         DrawCaps(g);
         DrawRainWater(g);
         foreach (Vehicle v in vehicles) DrawVehicle(g, v);
+        DrawSleds(g);
         DrawDebris(g, true);
         DrawBodies(g);
         DrawDebris(g, false);
-        foreach (Chunk c in chunks)
+        DrawFlyers(g);
+        DrawDriftPuffs(g);
+        Particle[] ps = precip.Items;
+        int pc = precip.Count;
+        for (int i = 0; i < pc; i++)
         {
-            int ri = Math.Max(1, Math.Min(11, (int)Math.Round(c.r)));
-            Bitmap bm = chunkSprites[ri, c.variant];
-            g.DrawImageUnscaled(bm, (int)(c.x - bm.Width / 2), (int)(c.y - bm.Height / 2));
+            if (ps[i].Kind != PrecipitationKind.Chunk) continue;
+            int ri = Math.Max(1, Math.Min(11, (int)Math.Round(ps[i].Size / 2)));
+            Bitmap bm = chunkSprites[ri, (ps[i].UserInt % 3 + 3) % 3];
+            g.DrawImageUnscaled(bm, (int)(ps[i].Position.X - bm.Width / 2), (int)(ps[i].Position.Y - bm.Height / 2));
         }
         DrawFlakes(g, 1);
         DrawFlakes(g, 2);
         DrawWeather(g);
+        DrawHail(g);
+        DrawShovel(g);
         DrawMessages(g);
     }
 
     void DrawFlakes(Graphics g, int layer)
     {
-        foreach (Flake f in flakes)
+        Particle[] ps = precip.Items;
+        int pc = precip.Count;
+        for (int i = 0; i < pc; i++)
         {
-            if (f.layer != layer) continue;
-            Bitmap[] frames = flakeSprites[f.kind];
-            int fi = ((int)(f.rot / 5f) % 12 + 12) % 12;
+            if (ps[i].Kind != PrecipitationKind.Flake || FlakeLayer(ps[i].Depth) != layer) continue;
+            int kind = ps[i].UserInt;
+            if (kind < 0 || kind >= flakeSprites.Length) kind = 0;
+            Bitmap[] frames = flakeSprites[kind];
+            int fi = ((int)(ps[i].Rotation / 5f) % 12 + 12) % 12;
             Bitmap bm = frames[fi];
-            g.DrawImageUnscaled(bm, (int)(f.x - bm.Width / 2), (int)(f.y - bm.Height / 2));
+            g.DrawImageUnscaled(bm, (int)(ps[i].Position.X - bm.Width / 2), (int)(ps[i].Position.Y - bm.Height / 2));
         }
     }
 
@@ -1453,14 +1264,16 @@ partial class SnowForm : Form
         if (!capsOn) return;
         foreach (WinInfo w in zOrder)
         {
-            if (w.noSnow) continue;
-            int n = w.cap.Length;
+            if (w.noSnow || w.ledge == null) continue;
+            float[] cap = w.ledge.Columns;
+            bool[] hid = w.ledge.Hidden;
+            int n = cap.Length;
             int i = 0;
             while (i < n)
             {
-                if (!w.vis[i] || w.cap[i] < 0.5f * s) { i++; continue; }
+                if (hid[i] || cap[i] < 0.5f * s) { i++; continue; }
                 int st = i;
-                while (i < n && w.vis[i] && w.cap[i] >= 0.5f * s) i++;
+                while (i < n && !hid[i] && cap[i] >= 0.5f * s) i++;
                 int en = i - 1;
                 int cnt = en - st + 1;
                 PointF[] top = new PointF[cnt + 1];
@@ -1468,11 +1281,11 @@ partial class SnowForm : Form
                 for (int k = 0; k < cnt; k++)
                 {
                     int hj = (int)(((uint)(st + k) * 2654435761u) >> 29) % 3 - 1;   // kucuk puruzler
-                    float cy = w.cap[st + k] > 3 * s ? hj * s : 0;
-                    top[k] = new PointF(w.rect.Left + (st + k) * CW, w.rect.Top - w.cap[st + k] + cy);
+                    float cy = cap[st + k] > 3 * s ? hj * s : 0;
+                    top[k] = new PointF(w.rect.Left + (st + k) * CW, w.rect.Top - cap[st + k] + cy);
                     if (top[k].Y < minY) minY = top[k].Y;
                 }
-                top[cnt] = new PointF(w.rect.Left + (en + 1) * CW, w.rect.Top - w.cap[en]);
+                top[cnt] = new PointF(w.rect.Left + (en + 1) * CW, w.rect.Top - cap[en]);
                 PointF[] poly = new PointF[cnt + 3];
                 poly[0] = new PointF(top[0].X, w.rect.Top + 1);
                 Array.Copy(top, 0, poly, 1, cnt + 1);
@@ -1484,17 +1297,18 @@ partial class SnowForm : Form
                 for (int k = st; k <= en; k += 7)
                 {
                     int hsh = (k * 7919 + (int)(w.hwnd.ToInt64() & 0xffff)) % 13;
-                    if (hsh != 0 || w.cap[k] < 3 * s) continue;
+                    if (hsh != 0 || cap[k] < 3 * s) continue;
                     float v = (float)Math.Sin(t * (2 + k % 3) + k);
-                    if (v > 0.88f) Sparkle(g, w.rect.Left + k * CW, w.rect.Top - w.cap[k] + 3 * s, 2, k % 2 == 0);
+                    if (v > 0.88f) Sparkle(g, w.rect.Left + k * CW, w.rect.Top - cap[k] + 3 * s, 2, k % 2 == 0);
                 }
             }
             // buz sarkitlari
-            foreach (Icicle ic in w.icicles)
+            foreach (Rengine.Snow.Icicle ic in icicleSys.Icicles)
             {
-                int ci = (int)(ic.off / CW);
-                if (ci < 0 || ci >= n || !w.vis[ci] || ic.len < 2 * s) continue;
-                DrawIcicle(g, w.rect.Left + ic.off, w.rect.Top, ic.w, ic.len);
+                if (ic.Ledge != w.ledge) continue;
+                int ci = (int)(ic.OffsetX / CW);
+                if (ci < 0 || ci >= n || hid[ci] || ic.Length < 2 * s) continue;
+                DrawIcicle(g, ic.X, w.rect.Top, ic.Width, ic.Length);
             }
         }
     }
@@ -1509,31 +1323,28 @@ partial class SnowForm : Form
 
     void DrawBodies(Graphics g)
     {
+        IList<Snowball> all = balls.Balls;
         // golgeler
-        foreach (Body b in bodies)
+        foreach (Snowball sb in all)
         {
-            if (!b.grounded || b.held || b.below != null) continue;
-            g.FillEllipse(bShadow, b.x - b.r * 0.85f, b.supY - b.r * 0.1f, b.r * 1.7f, b.r * 0.24f);
+            Rengine.Body b = sb.Body;
+            if (!b.Grounded || sb.Held || sb.BallBelow != null) continue;
+            HeightField hf = b.GroundSurface as HeightField;
+            if (hf == null) continue;
+            float r = b.Radius;
+            float supY = hf.SurfaceY(b.Position.X);
+            g.FillEllipse(bShadow, b.Position.X - r * 0.85f, supY - r * 0.1f, r * 1.7f, r * 0.24f);
         }
         // once kardan adamlarin kollari (govdenin arkasinda)
-        foreach (Body b in bodies)
-        {
-            if (!b.snowman || b.below != null) continue;
-            List<Body> ch = Chain(b);
-            if (ch.Count == 3) DrawArms(g, b, ch[0], ch[1]);
-        }
-        foreach (Body b in bodies) DrawBall(g, b);
-        foreach (Body b in bodies)
-        {
-            if (!b.snowman || b.below != null) continue;
-            List<Body> ch = Chain(b);
-            if (ch.Count == 3) DrawSnowmanFace(g, b, ch[0], ch[1], ch[2]);
-        }
+        foreach (Snowman sm in snowmen.Snowmen) DrawArms(g, sm);
+        foreach (Snowball sb in all) DrawBall(g, sb);
+        foreach (Snowman sm in snowmen.Snowmen) DrawSnowmanFace(g, sm);
     }
 
-    void DrawBall(Graphics g, Body b)
+    void DrawBall(Graphics g, Snowball sb)
     {
-        float r = b.r, x = b.x, y = b.y;
+        Rengine.Body b = sb.Body;
+        float r = b.Radius, x = b.Position.X, y = b.Position.Y;
         using (GraphicsPath gp = new GraphicsPath())
         {
             gp.AddEllipse(x - r, y - r, 2 * r, 2 * r);
@@ -1547,25 +1358,36 @@ partial class SnowForm : Form
             }
         }
         // kar kumelenmesi dokusu (top yuvarlandikca doner)
-        for (int k = 0; k < 10; k++)
-        {
-            double a = b.tA[k] + b.rot;
-            float cx = x + (float)Math.Cos(a) * b.tR[k] * r, cy = y + (float)Math.Sin(a) * b.tR[k] * r;
-            float sz = Math.Max(2, b.tS[k] * r);
-            g.FillEllipse(k % 3 == 0 ? bTex2 : bTex, cx - sz / 2, cy - sz / 2, sz, sz * 0.8f);
-        }
+        BallLook L = sb.UserData as BallLook;
+        if (L != null)
+            for (int k = 0; k < 10; k++)
+            {
+                double a = L.tA[k] + b.Rotation;
+                float cx = x + (float)Math.Cos(a) * L.tR[k] * r, cy = y + (float)Math.Sin(a) * L.tR[k] * r;
+                float sz = Math.Max(2, L.tS[k] * r);
+                g.FillEllipse(k % 3 == 0 ? bTex2 : bTex, cx - sz / 2, cy - sz / 2, sz, sz * 0.8f);
+            }
         g.DrawEllipse(pEdge, x - r, y - r, 2 * r, 2 * r);
     }
 
-    void DrawArms(Graphics g, Body baseB, Body lower, Body body)
+    static SnowmanLook LookOf(Snowman sm)
     {
-        float R = body.r;
+        SnowmanLook L = sm.UserData as SnowmanLook;
+        if (L == null) { L = new SnowmanLook(); sm.UserData = L; }
+        return L;
+    }
+
+    void DrawArms(Graphics g, Snowman sm)
+    {
+        SnowmanLook look = LookOf(sm);
+        Snowball body = sm.Middle;
+        float R = body.Radius;
         GraphicsState st = g.Save();
-        g.TranslateTransform(body.x, body.y);
-        g.RotateTransform(TiltDeg(lower, body));
+        g.TranslateTransform(body.Position.X, body.Position.Y);
+        g.RotateTransform(TiltDeg(sm.Bottom, body));
         for (int side = -1; side <= 1; side += 2)
         {
-            float ang = (32 + baseB.armAng * side) * (float)Math.PI / 180;
+            float ang = (32 + look.armAng * side) * (float)Math.PI / 180;
             float sx = side * 0.65f * R, sy = -0.25f * R;
             float L = 1.3f * R;
             float ex = sx + side * L * (float)Math.Cos(ang), ey = sy - L * (float)Math.Sin(ang);
@@ -1578,13 +1400,15 @@ partial class SnowForm : Form
         g.Restore(st);
     }
 
-    void DrawSnowmanFace(Graphics g, Body baseB, Body lower, Body mid, Body head)
+    void DrawSnowmanFace(Graphics g, Snowman sm)
     {
+        SnowmanLook look = LookOf(sm);
+        Snowball lower = sm.Bottom, mid = sm.Middle, head = sm.Head;
         // dugmeler
         GraphicsState st = g.Save();
-        g.TranslateTransform(mid.x, mid.y);
+        g.TranslateTransform(mid.Position.X, mid.Position.Y);
         g.RotateTransform(TiltDeg(lower, mid));
-        float R = mid.r;
+        float R = mid.Radius;
         for (int k = -1; k <= 1; k++)
         {
             float d = Math.Max(4, R * 0.16f);
@@ -1593,9 +1417,9 @@ partial class SnowForm : Form
         }
         g.Restore(st);
 
-        float r = head.r;
+        float r = head.Radius;
         st = g.Save();
-        g.TranslateTransform(head.x, head.y);
+        g.TranslateTransform(head.Position.X, head.Position.Y);
         g.RotateTransform(TiltDeg(mid, head));
         // atki
         g.FillRectangle(bRed, -r * 0.88f, r * 0.62f, r * 1.76f, r * 0.3f);
@@ -1603,7 +1427,7 @@ partial class SnowForm : Form
             for (int k = -2; k <= 2; k++) g.DrawLine(stripe, k * r * 0.33f, r * 0.63f, k * r * 0.33f, r * 0.9f);
         GraphicsState st2 = g.Save();
         g.TranslateTransform(r * 0.4f, r * 0.75f);
-        g.RotateTransform(-baseB.hatAng * 0.8f);
+        g.RotateTransform(-look.hatAng * 0.8f);
         g.FillRectangle(bRed, 0, 0, r * 0.3f, r * 0.95f);
         using (Pen fr = new Pen(Color.FromArgb(205, 30, 45), 1))
             for (int k = 0; k < 4; k++) g.DrawLine(fr, k * r * 0.09f, r * 0.95f, k * r * 0.09f, r * 1.08f);
@@ -1630,8 +1454,8 @@ partial class SnowForm : Form
         }
         // sapka (sallanir)
         g.TranslateTransform(0, -r * 0.85f);
-        g.RotateTransform(baseB.hatAng);
-        DrawHat(g, r, -0.0f, baseB.hatSnow);
+        g.RotateTransform(look.hatAng);
+        DrawHat(g, r, -0.0f, look.hatSnow);
         g.Restore(st);
     }
 
@@ -1655,11 +1479,11 @@ partial class SnowForm : Form
 
     void DrawDebris(Graphics g, bool behind)
     {
-        foreach (Debris d in debris)
+        foreach (DebrisInfo d in debris)
         {
             if ((d.kind == 1) != behind) continue;
             GraphicsState st = g.Save();
-            g.TranslateTransform(d.x, d.y);
+            g.TranslateTransform(d.body.Position.X, d.body.Position.Y);
             g.RotateTransform(d.ang);
             switch (d.kind)
             {
@@ -1793,7 +1617,6 @@ partial class SnowForm : Form
 // Konum: once Windows konum servisi, olmazsa IP'den yaklasik konum.
 // Hava: Open-Meteo (ucretsiz, anahtar gerektirmez).
 
-class Drop { public float x, y, vy, len; }
 
 partial class SnowForm
 {
@@ -1808,8 +1631,7 @@ partial class SnowForm
     bool wxThunder;
     string wxDesc = "";
 
-    readonly List<Drop> drops = new List<Drop>();
-    float boltTime, nextBolt = 10;
+    float boltTime;
     PointF[] bolt;
 
     ToolStripMenuItem autoItem, infoItem, manualSnowItem;
@@ -1853,6 +1675,8 @@ partial class SnowForm
                 pilePct = F("kar_yuksekligi", 20); capsOn = B("pencere_kar", true); iciclesOn = B("sarkit", true);
                 windPush = B("ruzgar", true); vehFreq = (int)F("araclar", 2); snowmanStorm = B("kardan_adam_firtina", true);
                 perfMode = (int)F("performans", 0);
+                manHail = B("dolu", false); flyersOn = B("ucan_nesneler", true); driftOn = B("savrulma", true);
+                sledsOn = B("kizak", true); shovelOn = B("kurek", true);
 
                 string city; double la, lo;
                 if (d.TryGetValue("city", out city) && city != "" &&
@@ -1887,6 +1711,11 @@ partial class SnowForm
             sb.AppendLine("araclar=" + vehFreq);
             sb.AppendLine("kardan_adam_firtina=" + (snowmanStorm ? "1" : "0"));
             sb.AppendLine("performans=" + perfMode);
+            sb.AppendLine("dolu=" + (manHail ? "1" : "0"));
+            sb.AppendLine("ucan_nesneler=" + (flyersOn ? "1" : "0"));
+            sb.AppendLine("savrulma=" + (driftOn ? "1" : "0"));
+            sb.AppendLine("kizak=" + (sledsOn ? "1" : "0"));
+            sb.AppendLine("kurek=" + (shovelOn ? "1" : "0"));
             if (haveManual)
             {
                 sb.AppendLine("city=" + manCity);
@@ -1932,10 +1761,9 @@ partial class SnowForm
         }
         else
         {
-            wxSnow = 1; wxRain = 0; wxWindX = 0; wxTemp = float.NaN; wxThunder = false;
+            wxSnow = 1; wxRain = 0; wxWindX = 0; wxTemp = float.NaN; wxThunder = false; wxHail = 0;
             ApplyManualWeather();
-            drops.Clear();
-            SetTrayText("SnowHere! - sağ tık: menü");
+            SetTrayText("SnowHere! " + AppVersion + " - sağ tık: menü");
             Say("Auto mod kapalı", W / 2f, 60 * s);
         }
         UpdateLocMenu();
@@ -1950,75 +1778,23 @@ partial class SnowForm
     }
 
     // ---- her karede ----
+    // yagmur, erime, buz sarkitlari ve simsek zamanlamasi Rengine : Snow'da; burada sadece veri alma
     void WeatherTick()
     {
         if (autoMode && !fetching && DateTime.Now >= nextFetch) FetchWeather();
-
-        // yagmur
-        float rainNow = EffRain();
-        if (rainNow > 0)
-        {
-            float rate = rainNow * 7f * (W / 1920f) * quality;
-            int cnt = (int)rate + (R01() < rate - (int)rate ? 1 : 0);
-            for (int i = 0; i < cnt && drops.Count < 2500; i++)
-                drops.Add(new Drop { x = RR(-200, W + 200) * 1f, y = -20 * s, vy = RR(16, 22) * s, len = RR(10, 18) * s });
-        }
-        for (int i = drops.Count - 1; i >= 0; i--)
-        {
-            Drop d = drops[i];
-            float py = d.y;
-            d.x += EffWindX() * 1.4f;
-            d.y += d.vy;
-            if (d.y > H || d.x < -250 || d.x > W + 250) { drops.RemoveAt(i); continue; }
-            if (d.x < 0 || d.x >= W) continue;
-            float surf; WinInfo w;
-            if (FindSupport(d.x, py, d.y, 0, out surf, out w))
-            {
-                // yagmur kari eritir
-                if (w == null) { int c = Col(d.x); h[c] = Math.Max(0, h[c] - 0.25f * s); }
-                else
-                {
-                    int c = (int)((d.x - w.rect.Left) / CW);
-                    if (c >= 0 && c < w.cap.Length) w.cap[c] = Math.Max(0, w.cap[c] - 0.35f * s);
-                }
-                OnDropLanded(d.x, surf, w);
-                drops.RemoveAt(i);
-            }
-        }
-
-        // sicaklik 0'in ustundeyse kar yavasca erir, sarkitlar damlar
-        if (!float.IsNaN(wxTemp) && wxTemp > 0.5f)
-        {
-            float melt = Math.Min(4f, wxTemp) * 0.0015f * s;
-            for (int i = 0; i < N; i++) if (h[i] > 0) h[i] = Math.Max(0, h[i] - melt);
-            foreach (WinInfo w in zOrder)
-            {
-                for (int i = 0; i < w.cap.Length; i++) if (w.cap[i] > 0) w.cap[i] = Math.Max(0, w.cap[i] - melt * 1.5f);
-                for (int k = w.icicles.Count - 1; k >= 0; k--)
-                {
-                    w.icicles[k].len -= melt * 2;
-                    if (w.icicles[k].len <= 0) w.icicles.RemoveAt(k);
-                }
-            }
-        }
-
-        // simsek
         if (boltTime > 0) boltTime -= 1f / 30f;
-        if (wxThunder)
-        {
-            nextBolt -= 1f / 30f;
-            if (nextBolt <= 0)
-            {
-                nextBolt = RR(6, 18);
-                boltTime = 0.25f;
-                List<PointF> p = new List<PointF>();
-                float x = RR(W * 0.1f, W * 0.9f), y = 0;
-                float bottom = RR(H * 0.35f, H * 0.65f);
-                while (y < bottom) { p.Add(new PointF(x, y)); x += RR(-40, 40) * s; y += RR(25, 60) * s; }
-                p.Add(new PointF(x, y));
-                bolt = p.ToArray();
-            }
-        }
+    }
+
+    // Rengine hava sistemi simsek cakinca cagrilir
+    void MakeBolt()
+    {
+        boltTime = 0.25f;
+        List<PointF> p = new List<PointF>();
+        float x = RR(W * 0.1f, W * 0.9f), y = 0;
+        float bottom = RR(H * 0.35f, H * 0.65f);
+        while (y < bottom) { p.Add(new PointF(x, y)); x += RR(-40, 40) * s; y += RR(25, 60) * s; }
+        p.Add(new PointF(x, y));
+        bolt = p.ToArray();
     }
 
     float WeatherWind(float baseWind)
@@ -2028,12 +1804,18 @@ partial class SnowForm
 
     void DrawWeather(Graphics g)
     {
-        if (drops.Count > 0)
+        Particle[] ps = precip.Items;
+        int pc = precip.Count;
+        Pen p = null;
+        for (int i = 0; i < pc; i++)
         {
-            using (Pen p = new Pen(Color.FromArgb(150, 175, 210), Math.Max(1, 1.4f * s)))
-                foreach (Drop d in drops)
-                    g.DrawLine(p, d.x, d.y, d.x - EffWindX() * 1.4f * (d.len / d.vy), d.y - d.len);
+            if (ps[i].Kind != PrecipitationKind.Drop) continue;
+            if (p == null) p = new Pen(Color.FromArgb(150, 175, 210), Math.Max(1, 1.4f * s));
+            float x = ps[i].Position.X, y = ps[i].Position.Y, len = ps[i].C1;
+            float vy = Math.Max(1f, ps[i].Velocity.Y);
+            g.DrawLine(p, x, y, x - ps[i].Velocity.X * (len / vy), y - len);
         }
+        if (p != null) p.Dispose();
         if (boltTime > 0 && bolt != null)
         {
             using (Pen glow = new Pen(Color.FromArgb(200, 210, 255), 6 * s)) g.DrawLines(glow, bolt);
@@ -2110,7 +1892,7 @@ partial class SnowForm
         nextFetch = DateTime.Now.AddMinutes(10);
         if (!autoMode) return;
 
-        float snow = 0, rain = 0; bool thunder = false; string d;
+        float snow = 0, rain = 0, hail = 0; bool thunder = false; string d;
         switch (code)
         {
             case 0: d = "açık"; break;
@@ -2135,7 +1917,8 @@ partial class SnowForm
             case 85: snow = 1.2f; d = "kar sağanağı"; break;
             case 86: snow = 2.4f; d = "yoğun kar sağanağı"; break;
             case 95: rain = 1.6f; thunder = true; d = "gök gürültülü fırtına"; break;
-            case 96: case 99: rain = 1.8f; thunder = true; d = "dolulu fırtına"; break;
+            case 96: rain = 1.8f; thunder = true; hail = 0.8f; d = "dolulu fırtına"; break;
+            case 99: rain = 1.8f; thunder = true; hail = 1.6f; d = "şiddetli dolulu fırtına"; break;
             default: d = "kod " + code; break;
         }
         if (snow > 0 && windKmh > 35) { snow *= 1.5f; d += " (tipi)"; }
@@ -2144,7 +1927,7 @@ partial class SnowForm
         float toward = (float)((dirDeg + 180) * Math.PI / 180);
         wxWindKmh = windKmh;
         wxWindX = Math.Max(-6 * s, Math.Min(6 * s, (float)Math.Sin(toward) * windKmh * 0.08f * s));
-        wxSnow = snow; wxRain = rain; wxThunder = thunder; wxTemp = temp;
+        wxSnow = snow; wxRain = rain; wxThunder = thunder; wxTemp = temp; wxHail = hail;
         bool changed = d != wxDesc;
         wxDesc = d;
 
@@ -2486,7 +2269,6 @@ partial class SnowForm
 //  EKSTRA: performans, oyun modu, tam ekran zemini, su gideri, ruzgar
 // =====================================================================
 
-class Water { public float x, y, vx, life; public WinInfo win; }
 
 partial class SnowForm
 {
@@ -2501,8 +2283,7 @@ partial class SnowForm
     float wxWindKmh;
 
     // ---- su gideri ----
-    readonly List<Water> water = new List<Water>();
-    float drainX = -1, rainLinger;
+    float rainLinger;
 
     // ---- ruzgarin ittigi pencereler ----
     bool windPush = true;
@@ -2522,6 +2303,7 @@ partial class SnowForm
             testWind = 30; testWindDir = rnd.Next(2) == 0 ? -1 : 1;
             Say(testWindDir > 0 ? "Rüzgâr sağa esiyor →" : "← Rüzgâr sola esiyor", W / 2f, 60 * s);
         });
+        menu.Items.Add("Dolu yağdır (30 sn)", null, (o, e) => { testHail = 30; Say("Dolu başladı!", W / 2f, 60 * s); });
         pushItem = new ToolStripMenuItem("Rüzgâr pencereleri itsin");
         pushItem.Checked = windPush;
         pushItem.Click += (o, e) => { windPush = !windPush; pushItem.Checked = windPush; SaveSettings(); };
@@ -2553,10 +2335,11 @@ partial class SnowForm
 
     bool IsIdle()
     {
-        if (flakes.Count > 0 || chunks.Count > 0 || drops.Count > 0 || water.Count > 0 || vehicles.Count > 0 ||
-            msgs.Count > 0 || held != null || boltTime > 0 || groundY != groundTarget) return false;
-        foreach (Body b in bodies) if (Math.Abs(b.x - b.px) + Math.Abs(b.y - b.py) > 0.05f) return false;
-        foreach (Debris d in debris) if (!d.resting) return false;
+        if (precip.Count > 0 || vehicles.Count > 0 || msgs.Count > 0 || balls.Held != null || boltTime > 0 ||
+            groundY != groundTarget || wflow.TotalArea > 0.5f) return false;
+        foreach (Snowball sb in balls.Balls) if (sb.Body.Velocity.LengthSquared > 1f) return false;
+        foreach (DebrisInfo d in debris) if (!d.resting) return false;
+        if (!ExtrasIdle()) return false;
         return true;
     }
 
@@ -2602,86 +2385,46 @@ partial class SnowForm
     }
 
     // ---------------- yagmur suyu ve su gideri ----------------
-    void OnDropLanded(float x, float surf, WinInfo w)
-    {
-        if (water.Count > 1500 * quality || R01() > 0.45f) return;
-        Water wa = new Water { x = x, y = surf, life = 40, win = w };
-        if (w != null)
-        {
-            float mid = w.rect.Left + w.rect.Width / 2f;
-            wa.vx = (x < mid ? -1 : 1) * RR(1.5f, 3f) * s;   // pencere ustunden en yakin kenara akar
-        }
-        water.Add(wa);
-    }
-
+    // Suyun akisi Rengine : Snow WaterFlow'da; burada sadece giderin yeri secilir ve cizilir.
     void UpdateWater()
     {
         float dt = 1f / 30f;
         if (EffRain() > 0)
         {
             rainLinger = 20;
-            if (drainX < 0) drainX = RR(W * 0.12f, W * 0.88f);   // rastgele bir yerde su gideri
+            if (!wflow.DrainX.HasValue) wflow.DrainX = RR(W * 0.12f, W * 0.88f);   // rastgele bir yerde su gideri
         }
         else if (rainLinger > 0) rainLinger -= dt;
-        else if (water.Count == 0) drainX = -1;
-
-        for (int i = water.Count - 1; i >= 0; i--)
-        {
-            Water wa = water[i];
-            wa.life -= dt;
-            if (wa.life <= 0) { water.RemoveAt(i); continue; }
-            if (wa.win != null)
-            {
-                WinInfo w = wa.win;
-                wa.x += wa.vx;
-                int c = (int)((wa.x - w.rect.Left) / CW);
-                if (!zOrder.Contains(w) || c < 0 || c >= w.cap.Length)
-                {
-                    // pencere kenarindan damlayarak duser
-                    if (drops.Count < 3000) drops.Add(new Drop { x = wa.x, y = w.rect.Top + 2, vy = RR(8, 12) * s, len = RR(5, 8) * s });
-                    water.RemoveAt(i);
-                    continue;
-                }
-                wa.y = w.rect.Top - w.cap[c];
-                continue;
-            }
-            if (drainX < 0) { water.RemoveAt(i); continue; }
-            // yerde su giderine dogru akis (+ egim etkisi)
-            float dir = Math.Sign(drainX - wa.x);
-            float slope = (Ground(wa.x + 6 * s) - Ground(wa.x - 6 * s)) * 0.02f;
-            wa.vx += (dir * 3.6f * s - wa.vx) * 0.08f + slope;
-            wa.x += wa.vx;
-            if (wa.x < 0 || wa.x >= W) { water.RemoveAt(i); continue; }
-            wa.y = Ground(wa.x) - 1;
-            int cc = Col(wa.x);
-            h[cc] = Math.Max(0, h[cc] - 0.02f * s);              // akan su kari eritir
-            if (Math.Abs(wa.x - drainX) < 8 * s)
-            {
-                for (int k = Col(drainX - 18 * s); k <= Col(drainX + 18 * s); k++) h[k] = Math.Max(0, h[k] - 0.25f * s);
-                water.RemoveAt(i);
-            }
-        }
+        else if (wflow.DrainX.HasValue && wflow.TotalArea < 1f) { wflow.Clear(); wflow.DrainX = null; }
     }
 
     void DrawRainWater(Graphics g)
     {
-        if (drainX >= 0)
+        if (wflow.DrainX.HasValue)
         {
+            float drainX = wflow.DrainX.Value;
             float gw = 40 * s, gh = 8 * s, gx = drainX - gw / 2, gy = Ground(drainX) - gh * 0.6f;
             using (SolidBrush frame = new SolidBrush(Color.FromArgb(70, 75, 85))) g.FillRectangle(frame, gx - 2 * s, gy - 2 * s, gw + 4 * s, gh + 4 * s);
             using (SolidBrush hole = new SolidBrush(Color.FromArgb(22, 25, 32))) g.FillRectangle(hole, gx, gy, gw, gh);
             using (Pen bar = new Pen(Color.FromArgb(125, 130, 140), Math.Max(1, 2 * s)))
                 for (int k = 1; k < 7; k++) g.DrawLine(bar, gx + k * gw / 7, gy, gx + k * gw / 7, gy + gh);
         }
-        if (water.Count == 0) return;
-        using (SolidBrush wb = new SolidBrush(Color.FromArgb(80, 135, 205)))
-        using (SolidBrush hl = new SolidBrush(Color.FromArgb(175, 212, 250)))
-            foreach (Water wa in water)
-            {
-                float len = Math.Max(3, Math.Min(9 * s, Math.Abs(wa.vx) * 2 + 3 * s));
-                g.FillRectangle(wb, wa.x - len / 2, wa.y - 2.5f * s, len, 2.5f * s);
-                g.FillRectangle(hl, wa.x - len / 4, wa.y - 2.5f * s, len / 2, 1);
-            }
+        float[] dep = wflow.Depths;
+        float minD = 0.15f * s;
+        SolidBrush wb = null, hl = null;
+        for (int i = 0; i < dep.Length; i++)
+        {
+            if (dep[i] < minD) continue;
+            if (wb == null) { wb = new SolidBrush(Color.FromArgb(80, 135, 205)); hl = new SolidBrush(Color.FromArgb(175, 212, 250)); }
+            float x = i * CW;
+            float th = Math.Max(1.5f * s, Math.Min(5 * s, dep[i] * 2.5f));
+            float y = groundY - h[i];
+            g.FillRectangle(wb, x, y - th, CW, th);
+            // akan suyun parlak lekeleri
+            if ((int)(i + t * 12 * (wflow.DrainX.HasValue && wflow.DrainX.Value < x ? 1 : -1)) % 5 == 0)
+                g.FillRectangle(hl, x, y - th, CW, 1);
+        }
+        if (wb != null) { wb.Dispose(); hl.Dispose(); }
     }
 
     // ---------------- ruzgar pencereleri iter ----------------
@@ -2716,6 +2459,7 @@ partial class SnowForm
             // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             Native.SetWindowPos(w.hwnd, IntPtr.Zero, r.L + dx, r.T, 0, 0, 0x0001 | 0x0004 | 0x0010 | 0x4000);
             w.rect = new Rectangle(w.rect.X + dx, w.rect.Y, w.rect.Width, w.rect.Height);
+            if (w.ledge != null) w.ledge.Left = w.rect.Left;
             windNudgeTick = tick;
         }
     }
@@ -2755,9 +2499,22 @@ partial class SnowForm
     void ApplySettingsEffects()
     {
         maxH = H * pilePct / 100f;
-        for (int i = 0; i < N; i++) if (h[i] > maxH) h[i] = maxH;
-        if (!capsOn) foreach (WinInfo w in zOrder) { if (!w.noSnow) DumpSnow(w, 0, 0); w.Reset(); }
-        if (!iciclesOn) foreach (WinInfo w in zOrder) w.icicles.Clear();
+        if (ground != null)
+        {
+            ground.MaxHeight = maxH;
+            for (int i = 0; i < N; i++) if (h[i] > maxH) h[i] = maxH;
+        }
+        if (pack != null)
+        {
+            if (!capsOn) foreach (WinInfo w in zOrder) { if (!w.noSnow) DumpSnow(w, 0, 0); ResetLedge(w); }
+            foreach (WinInfo w in zOrder) if (w.ledge != null) w.ledge.Enabled = capsOn && !w.noSnow;
+        }
+        if (icicleSys != null)
+        {
+            icicleSys.Enabled = iciclesOn;
+            if (!iciclesOn) icicleSys.Clear();
+        }
+        ApplyExtraSettings();
         if (pushItem != null) pushItem.Checked = windPush;
         if (manualSnowItem != null) manualSnowItem.Checked = snowing;
         ApplyManualWeather();
@@ -2795,6 +2552,7 @@ partial class SnowForm
     {
         snowAmount = 1; snowing = true; manRain = 0; manWind = 0; manTemp = -2; manThunder = false;
         pilePct = 20; capsOn = true; iciclesOn = true; windPush = true; vehFreq = 2; snowmanStorm = true; perfMode = 0;
+        manHail = false; flyersOn = true; driftOn = true; sledsOn = true; shovelOn = true;
         ApplySettingsEffects();
         SaveSettings();
     }
@@ -2858,7 +2616,7 @@ partial class SnowForm
         manualOnly.Clear();
 
         Form f = new Form();
-        f.Text = "SnowHere! Ayarları";
+        f.Text = "SnowHere! " + AppVersion + " Ayarları";
         f.Font = new Font("Segoe UI", 9.5f);
         f.FormBorderStyle = FormBorderStyle.FixedSingle;
         f.MaximizeBox = false;
@@ -2884,6 +2642,7 @@ partial class SnowForm
         AddSlider(g1, "Rüzgâr (yön ve hız)", -60, 60, (int)manWind, WindText, v => manWind = v, true);
         AddSlider(g1, "Sıcaklık", -15, 20, (int)manTemp, v => v + " °C" + (v > 0 ? " (erir)" : ""), v => manTemp = v, true);
         AddCheck(g1, "Gök gürültüsü ve şimşek", manThunder, v => manThunder = v, true);
+        AddCheck(g1, "Dolu yağsın", manHail, v => manHail = v, true);
 
         // --- Kar ve pencereler ---
         TableLayoutPanel g2 = NewGroup(root, "Kar ve pencereler");
@@ -2891,11 +2650,15 @@ partial class SnowForm
         AddCheck(g2, "Pencerelerin üstünde kar biriksin", capsOn, v => capsOn = v, false);
         AddCheck(g2, "Buz sarkıtları oluşsun", iciclesOn, v => iciclesOn = v, false);
         AddCheck(g2, "Rüzgâr pencereleri yavaşça itsin", windPush, v => windPush = v, false);
+        AddCheck(g2, "Sert rüzgârda kar savrulsun", driftOn, v => driftOn = v, false);
 
         // --- Eglence ---
         TableLayoutPanel g3 = NewGroup(root, "Eğlence");
         AddCombo(g3, "Kar araçları", new[] { "Kapalı", "Az", "Normal", "Çok" }, vehFreq, v => vehFreq = v);
         AddCheck(g3, "Kardan adam yapınca kar fırtınası başlasın", snowmanStorm, v => snowmanStorm = v, false);
+        AddCheck(g3, "Kızakla kayan kardan adamlar gelsin", sledsOn, v => sledsOn = v, false);
+        AddCheck(g3, "Rüzgârda yaprak, poşet ve kâğıt uçsun", flyersOn, v => flyersOn = v, false);
+        AddCheck(g3, "Sağ tık basılı tutup sürükle: kar küre", shovelOn, v => shovelOn = v, false);
 
         // --- Sistem ---
         TableLayoutPanel g4 = NewGroup(root, "Sistem");
@@ -2910,6 +2673,8 @@ partial class SnowForm
         bClose.Click += (o, e) => f.Close();
         btns.Controls.Add(bDef); btns.Controls.Add(bClose);
         root.Controls.Add(btns);
+        root.Controls.Add(new Label { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(4, 6, 0, 0),
+            Text = "SnowHere! " + AppVersion + "  ·  " + RengineInfo.Credit + " (" + RengineInfo.FullName + ", " + SnowInfo.Name + " " + SnowInfo.Version + ")" });
 
         Size pref = root.GetPreferredSize(Size.Empty);
         f.ClientSize = new Size(pref.Width + 20, Math.Min(H - 100, pref.Height + 4));
@@ -2936,5 +2701,497 @@ partial class SnowForm
                     : "Elle ayar modu (aşağıdaki hava ayarları geçerli)";
         }
         finally { refreshing = false; }
+    }
+}
+
+// =====================================================================
+//  26.1.1 YENILIKLERI: ruzgarda ucan nesneler, kar savrulmasi, dolu,
+//  fareyle kar kureme, kizakla kayan kardan adam. Fizik: Rengine : Snow.
+// =====================================================================
+
+class FlyerLook { public Color color, color2; public float size; public int variant; }
+class Sled
+{
+    public Rengine.Body body; public int dir; public float speed, age, stuck, angle, crashTime;
+    public bool crashed;
+}
+
+partial class SnowForm
+{
+    public const string AppVersion = "26.1.1";
+
+    SnowDrift drift;
+    WindBlownSystem flyers;
+    readonly List<Sled> sleds = new List<Sled>();
+    float flyerDebt, nextSled = 40;
+    float wxHail, testHail;
+    bool manHail, flyersOn = true, driftOn = true, sledsOn = true, shovelOn = true;
+    bool shoveling;
+    PointF lastShovel;
+    SolidBrush[] driftBrushes;
+
+    float EffHail() { return Math.Max(autoMode ? wxHail : (manHail ? 1f : 0), testHail > 0 ? 1.2f : 0); }
+
+    void SetupExtras()
+    {
+        drift = world.AddModule(new SnowDrift());
+        drift.ThresholdSpeed = 28 * weatherSys.WindUnitsPerKmh;     // ~28 km/sa'ten itibaren kar savrulur
+        drift.ErosionPerSecond = 1.6f * s;
+        drift.ShelterHeight = 3 * s;
+        drift.PuffSize = 4f * s;
+        drift.PuffsPerArea = 0.5f / (s * s);
+        drift.MaxPuffsPerSecond = 350;
+        drift.BlowOffChunkArea = 35 * s * s;
+
+        flyers = world.AddModule(new WindBlownSystem());
+        flyers.Wind = weatherSys.Wind;
+        flyers.TakeOffSpeed = 16 * weatherSys.WindUnitsPerKmh;
+        flyers.GravityScale = 0.3f;
+        flyers.MaxObjects = 45;
+        flyers.KillBounds = new RRect(-350 * s, -900 * s, W + 350 * s, H + 100 * s);
+
+        precip.HailPerSecond = 22f;
+        precip.HailMass = 0.012f;
+        precip.HailMeltSeconds = 6f;
+        precip.HailBounces = 2;
+
+        driftBrushes = new SolidBrush[8];
+        // opak renkler: pencere seffaflik anahtarina (pembe) karismasin
+        for (int i = 0; i < 8; i++) driftBrushes[i] = new SolidBrush(Color.FromArgb(222 + i * 4, 233 + i * 3, 248 + i));
+        ApplyExtraSettings();
+    }
+
+    void ApplyExtraSettings()
+    {
+        if (drift != null) drift.Enabled = driftOn;
+        if (flyers != null && !flyersOn) flyers.Clear();
+        if (!sledsOn) ClearSleds();
+    }
+
+    void ClearExtras()
+    {
+        if (flyers != null) flyers.Clear();
+        ClearSleds();
+        shoveling = false;
+    }
+
+    bool ExtrasIdle()
+    {
+        if (sleds.Count > 0 || shoveling) return false;
+        foreach (WindBlownObject o in flyers.Objects) if (!o.Resting) return false;
+        return true;
+    }
+
+    // ---------------- her kare: Rengine adimindan once ----------------
+    void UpdateExtrasPre(float dt)
+    {
+        if (testHail > 0) testHail -= dt;
+        UpdateFlyerSpawn(dt);
+        UpdateSledsPre(dt);
+        UpdateShovel();
+    }
+
+    // ---------------- her kare: Rengine adimindan sonra ----------------
+    void UpdateExtrasPost(float dt)
+    {
+        UpdateSledsPost(dt);
+    }
+
+    // =========== ruzgarda ucan nesneler: yaprak, poset, kagit ===========
+    static readonly Color[] leafColors = {
+        Color.FromArgb(196, 92, 28), Color.FromArgb(222, 158, 40), Color.FromArgb(160, 58, 30),
+        Color.FromArgb(132, 96, 44), Color.FromArgb(205, 120, 35), Color.FromArgb(150, 130, 50) };
+    static readonly Color[] bagColors = {
+        Color.FromArgb(236, 245, 250), Color.FromArgb(120, 170, 235), Color.FromArgb(235, 90, 90),
+        Color.FromArgb(250, 250, 250), Color.FromArgb(90, 190, 120) };
+
+    void UpdateFlyerSpawn(float dt)
+    {
+        if (!flyersOn || gameMode) return;
+        float kmh = weatherSys.Current.WindKmh;
+        float wx = weatherSys.Wind.Velocity.X;
+        if (kmh < 18 || Math.Abs(wx) < 1) return;
+        flyerDebt += (kmh - 18) * 0.035f * (W / 1920f) * dt;
+        while (flyerDebt >= 1)
+        {
+            flyerDebt -= 1;
+            int dir = wx > 0 ? 1 : -1;
+            float x = dir > 0 ? -25 * s : W + 25 * s;
+            float y = RR(H * 0.12f, groundY - 60 * s);
+            double k = rnd.NextDouble();
+            int kind = k < 0.6 ? 0 : (k < 0.8 ? 1 : 2);
+            float r = kind == 0 ? RR(7, 10) * s : (kind == 1 ? RR(14, 19) * s : RR(11, 15) * s);
+            WindBlownObject o = flyers.Spawn(new Vec2(x, y), new Vec2(wx * 0.8f, RR(-20, 20) * s), r, kind);
+            o.Life = 150;
+            FlyerLook L = new FlyerLook { size = r, variant = rnd.Next(3) };
+            if (kind == 0)
+            {
+                o.Drag = 2.2f; o.Lift = 0.42f; o.Flutter = 0.75f;
+                L.color = leafColors[rnd.Next(leafColors.Length)];
+                L.color2 = Color.FromArgb(Math.Max(0, L.color.R - 50), Math.Max(0, L.color.G - 45), Math.Max(0, L.color.B - 20));
+            }
+            else if (kind == 1)
+            {
+                o.Drag = 3.6f; o.Lift = 0.95f; o.Flutter = 0.5f;
+                L.color = bagColors[rnd.Next(bagColors.Length)];
+                L.color2 = Color.FromArgb(Math.Max(0, L.color.R - 60), Math.Max(0, L.color.G - 60), Math.Max(0, L.color.B - 60));
+            }
+            else
+            {
+                o.Drag = 2.8f; o.Lift = 0.6f; o.Flutter = 0.65f;
+                L.color = Color.FromArgb(248, 246, 238);
+                L.color2 = Color.FromArgb(150, 150, 160);
+            }
+            o.UserData = L;
+        }
+    }
+
+    void DrawFlyers(Graphics g)
+    {
+        foreach (WindBlownObject o in flyers.Objects)
+        {
+            FlyerLook L = o.UserData as FlyerLook;
+            if (L == null) continue;
+            float r = L.size;
+            GraphicsState st = g.Save();
+            g.TranslateTransform(o.Position.X, o.Position.Y);
+            g.RotateTransform(o.Angle);
+            if (o.Kind == 0)
+            {
+                // yaprak: havada donerken yassilasir
+                float flip = o.Resting ? 1f : Math.Max(0.25f, Math.Abs((float)Math.Cos(o.Phase * 0.8f)));
+                g.ScaleTransform(1, flip);
+                PointF[] leaf = {
+                    new PointF(-r * 1.3f, 0), new PointF(-r * 0.6f, -r * 0.75f), new PointF(r * 0.4f, -r * 0.7f),
+                    new PointF(r * 1.25f, 0), new PointF(r * 0.4f, r * 0.7f), new PointF(-r * 0.6f, r * 0.75f) };
+                using (SolidBrush b = new SolidBrush(L.color)) g.FillPolygon(b, leaf);
+                using (Pen p = new Pen(L.color2, 1))
+                {
+                    g.DrawPolygon(p, leaf);
+                    g.DrawLine(p, -r * 1.3f, 0, r * 1.1f, 0);
+                    g.DrawLine(p, -r * 0.2f, 0, r * 0.25f, -r * 0.45f);
+                    g.DrawLine(p, -r * 0.2f, 0, r * 0.25f, r * 0.45f);
+                    g.DrawLine(p, -r * 1.3f, 0, -r * 1.75f, r * 0.15f);   // sap
+                }
+            }
+            else if (o.Kind == 1)
+            {
+                // poset: havada sisip soner
+                float puff = o.Resting ? 0.55f : 0.8f + 0.25f * (float)Math.Sin(o.Phase * 2.2f);
+                float bw = r * 1.5f, bh = r * 1.6f * puff;
+                using (SolidBrush b = new SolidBrush(L.color))
+                {
+                    g.FillEllipse(b, -bw / 2, -bh / 2 + r * 0.2f, bw, bh);
+                    g.FillRectangle(b, -bw * 0.42f, -bh / 2 + r * 0.1f, bw * 0.84f, bh * 0.5f);
+                }
+                using (Pen p = new Pen(L.color2, 1))
+                {
+                    g.DrawEllipse(p, -bw / 2, -bh / 2 + r * 0.2f, bw, bh);
+                    // kulplar
+                    g.DrawArc(p, -bw * 0.45f, -bh / 2 - r * 0.45f, bw * 0.32f, r * 0.75f, 180, 180);
+                    g.DrawArc(p, bw * 0.13f, -bh / 2 - r * 0.45f, bw * 0.32f, r * 0.75f, 180, 180);
+                    // kirisiklar
+                    g.DrawLine(p, -bw * 0.15f, -bh * 0.1f, -bw * 0.05f, bh * 0.3f);
+                    g.DrawLine(p, bw * 0.18f, -bh * 0.05f, bw * 0.1f, bh * 0.25f);
+                }
+            }
+            else
+            {
+                // kagit: donerken kenarindan gorunur
+                float flip = o.Resting ? 1f : Math.Max(0.15f, Math.Abs((float)Math.Cos(o.Phase * 0.6f)));
+                g.ScaleTransform(flip, 1);
+                float pw = r * 1.5f, ph = r * 1.9f;
+                using (SolidBrush b = new SolidBrush(L.color)) g.FillRectangle(b, -pw / 2, -ph / 2, pw, ph);
+                using (Pen p = new Pen(Color.FromArgb(185, 185, 195), 1)) g.DrawRectangle(p, -pw / 2, -ph / 2, pw, ph);
+                using (Pen p = new Pen(L.color2, 1))
+                    for (int k = 0; k < 4; k++)
+                    {
+                        float yy = -ph * 0.32f + k * ph * 0.2f;
+                        g.DrawLine(p, -pw * 0.32f, yy, pw * (k == 3 ? 0.05f : 0.32f), yy);
+                    }
+            }
+            g.Restore(st);
+        }
+    }
+
+    // =========== dolu ve savrulan kar cizimi ===========
+    void DrawHail(Graphics g)
+    {
+        Particle[] ps = precip.Items;
+        int pc = precip.Count;
+        SolidBrush ice = null; Pen edge = null;
+        for (int i = 0; i < pc; i++)
+        {
+            if (ps[i].Kind != PrecipitationKind.Hail) continue;
+            if (ice == null) { ice = new SolidBrush(Color.FromArgb(232, 240, 250)); edge = new Pen(Color.FromArgb(140, 170, 205), 1); }
+            float d = ps[i].Size;
+            if (ps[i].UserInt >= 100 && ps[i].Life > 0) d *= Math.Max(0.35f, Math.Min(1f, (ps[i].Life - ps[i].Age) / 2f)); // erirken kuculur
+            float x = ps[i].Position.X - d / 2, y = ps[i].Position.Y - d / 2;
+            g.FillEllipse(ice, x, y, d, d);
+            g.DrawEllipse(edge, x, y, d, d);
+            g.FillRectangle(Brushes.White, x + d * 0.25f, y + d * 0.2f, 1, 1);
+        }
+        if (ice != null) { ice.Dispose(); edge.Dispose(); }
+    }
+
+    void DrawDriftPuffs(Graphics g)
+    {
+        Particle[] ps = precip.Items;
+        int pc = precip.Count;
+        for (int i = 0; i < pc; i++)
+        {
+            if (ps[i].Kind != PrecipitationKind.Drift) continue;
+            float life = ps[i].Life > 0 ? ps[i].Life : 1;
+            float a = Math.Max(0f, 1f - ps[i].Age / life);
+            float fadeIn = Math.Min(1f, ps[i].Age * 5f);
+            int bi = Math.Max(0, Math.Min(7, (int)(a * 8)));
+            // tozu ruzgar yonunde uzat; solarken kuculur
+            float d = ps[i].Size * (0.35f + 0.65f * a) * (0.4f + 0.6f * fadeIn);
+            if (d < 0.8f) continue;
+            float stretch = 1.2f + Math.Min(1.8f, Math.Abs(ps[i].Velocity.X) / (90 * s));
+            g.FillEllipse(driftBrushes[bi], ps[i].Position.X - d * stretch, ps[i].Position.Y - d * 0.5f, d * 2 * stretch, d);
+        }
+    }
+
+    // =========== fareyle kar kureme (sag tik basili tut + surukle) ===========
+    bool TryStartShovel(MouseEventArgs e)
+    {
+        if (!shovelOn) return false;
+        if (pack.FieldAt(new Vec2(e.X, e.Y), 10 * s) == null) return false;
+        shoveling = true;
+        lastShovel = new PointF(e.X, e.Y);
+        return true;
+    }
+
+    void UpdateShovel()
+    {
+        if (!shoveling) return;
+        if ((Control.MouseButtons & MouseButtons.Right) == 0) { shoveling = false; return; }
+        Point mp = PointToClient(Cursor.Position);
+        float dx = mp.X - lastShovel.X;
+        if (Math.Abs(dx) < 1) return;
+        // hizli surukleme: adim adim kure (kar yolda kalmasin)
+        int steps = Math.Max(1, (int)(Math.Abs(dx) / (6 * s)));
+        float moved = 0;
+        for (int k = 1; k <= steps; k++)
+        {
+            float x0 = lastShovel.X + dx * (k - 1) / steps, x1 = lastShovel.X + dx * k / steps;
+            float y = lastShovel.Y + (mp.Y - lastShovel.Y) * k / steps;
+            moved += pack.Shovel(new Vec2(x0, y), new Vec2(x1, y), 10 * s);
+        }
+        if (moved > 20 * s * s)
+        {
+            // kurekten savrulan kar tozu
+            int n = Math.Min(6, 1 + (int)(moved / (150 * s * s)));
+            int dir = dx > 0 ? 1 : -1;
+            for (int k = 0; k < n; k++)
+                precip.SpawnDrift(new Vec2(mp.X + dir * RR(6, 20) * s, mp.Y - RR(2, 10) * s),
+                    new Vec2(dir * RR(40, 140) * s, -RR(30, 120) * s), RR(2, 4) * s, RR(0.4f, 0.9f));
+        }
+        lastShovel = mp;
+    }
+
+    void DrawShovel(Graphics g)
+    {
+        if (!shoveling) return;
+        Point mp = PointToClient(Cursor.Position);
+        int dir = mp.X >= lastShovel.X ? 1 : -1;
+        GraphicsState st = g.Save();
+        g.TranslateTransform(mp.X, mp.Y);
+        g.ScaleTransform(dir * s, s);
+        using (Pen handle = new Pen(Color.FromArgb(120, 78, 40), 4))
+        {
+            g.DrawLine(handle, -6, -4, -40, -46);
+            g.DrawLine(handle, -46, -46, -34, -46);
+        }
+        PointF[] blade = { new PointF(-4, -14), new PointF(10, -16), new PointF(12, 2), new PointF(-2, 4) };
+        using (SolidBrush b = new SolidBrush(Color.FromArgb(205, 40, 45))) g.FillPolygon(b, blade);
+        using (Pen p = new Pen(Color.FromArgb(120, 20, 25), 1.5f)) g.DrawPolygon(p, blade);
+        g.Restore(st);
+    }
+
+    // =========== kizakla kayan kardan adam ===========
+    void SpawnSled()
+    {
+        int dir = rnd.Next(2) == 0 ? 1 : -1;
+        float r = 11 * s;
+        float x, y;
+        // once karli bir pencere ustunden kaymayi dene ("yamactan")
+        List<WinInfo> cands = new List<WinInfo>();
+        foreach (WinInfo w in zOrder)
+            if (!w.noSnow && w.ledge != null && w.ledge.Enabled && w.rect.Width > 220 * s && w.ledge.TotalArea / w.ledge.Width > 4 * s) cands.Add(w);
+        if (cands.Count > 0 && rnd.Next(3) > 0)
+        {
+            WinInfo w = cands[rnd.Next(cands.Count)];
+            x = dir > 0 ? w.rect.Left + 24 * s : w.rect.Right - 24 * s;
+            int col = w.ledge.ColumnAt(x);
+            if (w.ledge.IsHidden(col)) { x = dir > 0 ? r + 3 : W - r - 3; y = Ground(x) - r - 2; }
+            else y = w.rect.Top - w.ledge.HeightAt(x) - r - 2;
+        }
+        else
+        {
+            x = dir > 0 ? r + 3 : W - r - 3;
+            y = Ground(x) - r - 2;
+        }
+        Rengine.Body b = new Rengine.Body(new Vec2(x, y), r, 2.5f);
+        b.RollWhenGrounded = false;
+        b.Friction = 0.03f;
+        b.Restitution = 0.05f;
+        b.LinearDamping = 0.02f;
+        Sled sl = new Sled { body = b, dir = dir, speed = RR(150, 230) * s };
+        b.Tag = sl;
+        b.Name = "Sled";
+        world.AddBody(b);
+        sleds.Add(sl);
+    }
+
+    void ClearSleds()
+    {
+        foreach (Sled sl in sleds) if (sl.body.World != null) world.RemoveBody(sl.body);
+        sleds.Clear();
+    }
+
+    void UpdateSledsPre(float dt)
+    {
+        nextSled -= dt;
+        if (nextSled <= 0)
+        {
+            nextSled = demo ? RR(12, 20) : RR(50, 110);
+            if (sledsOn && !gameMode && sleds.Count < 2 && (AvgH() > 4 * s || demo)) SpawnSled();
+        }
+        foreach (Sled sl in sleds)
+        {
+            Rengine.Body b = sl.body;
+            if (sl.crashed) continue;
+            if (b.Grounded)
+            {
+                float vx = b.Velocity.X;
+                float target = sl.dir * sl.speed;
+                b.Velocity = new Vec2(vx + (target - vx) * Math.Min(1f, dt * 2.5f), b.Velocity.Y);
+                // karda kizak izi
+                if (b.GroundSurface == ground)
+                {
+                    int c = Col(b.Position.X);
+                    if (h[c] > 2 * s) h[c] -= 0.08f * s;
+                }
+            }
+        }
+    }
+
+    void UpdateSledsPost(float dt)
+    {
+        for (int i = sleds.Count - 1; i >= 0; i--)
+        {
+            Sled sl = sleds[i];
+            Rengine.Body b = sl.body;
+            sl.age += dt;
+            float r = b.Radius;
+            bool gone = b.World == null || b.Position.Y > H + 50;
+            if (!sl.crashed)
+            {
+                if ((sl.dir > 0 && b.Position.X >= W - r - 2 && sl.age > 1) || (sl.dir < 0 && b.Position.X <= r + 2 && sl.age > 1)) gone = true;
+                // bir yere takildi mi? (buyuk kar yigini, duvar)
+                if (b.Grounded && Math.Abs(b.Velocity.X) < 15 * s) sl.stuck += dt; else sl.stuck = 0;
+                if (sl.stuck > 1.2f) CrashSled(sl, null);
+                // egime gore egil
+                HeightField hf = b.GroundSurface as HeightField;
+                float target = hf != null ? (float)(Math.Atan(-hf.SlopeAt(b.Position.X)) * 180 / Math.PI) : (b.Velocity.Y < 0 ? -10 * sl.dir : 8 * sl.dir);
+                sl.angle += (target - sl.angle) * 0.2f;
+            }
+            else
+            {
+                sl.crashTime += dt;
+                sl.angle += ((sl.dir > 0 ? 160 : -160) - sl.angle) * 0.15f;   // ters dondu
+                if (sl.crashTime > 14) gone = true;
+            }
+            if (gone)
+            {
+                if (b.World != null) world.RemoveBody(b);
+                sleds.RemoveAt(i);
+            }
+        }
+    }
+
+    // kizak bir kartopuna carpti mi?
+    void OnSledImpact(ImpactInfo info)
+    {
+        Sled sl = info.Body.Tag as Sled;
+        Rengine.Body other = info.Other;
+        if (sl == null && other != null) { sl = other.Tag as Sled; other = info.Body; }
+        if (sl == null || sl.crashed || other == null) return;
+        if (SnowballSystem.Of(other) == null) return;
+        if (info.Speed < 50 * s) return;
+        CrashSled(sl, other);
+    }
+
+    void CrashSled(Sled sl, Rengine.Body hit)
+    {
+        if (sl.crashed) return;
+        sl.crashed = true;
+        Rengine.Body b = sl.body;
+        float r = b.Radius;
+        float vx = b.Velocity.X;
+        b.Velocity = new Vec2(vx * 0.3f, b.Velocity.Y);
+        b.Friction = 0.8f;
+        // kizakci kardan adam ucar: iki kucuk kartopu + sapka + havuc
+        float fx = b.Position.X, fy = b.Position.Y - r * 1.6f;
+        float throwV = Math.Max(Math.Abs(vx), 120 * s) * sl.dir;
+        Snowball body1 = NewBall(fx, fy, 9 * s);
+        body1.Body.Velocity = new Vec2(throwV * 0.8f, -RR(150, 240) * s);
+        Snowball head1 = NewBall(fx + sl.dir * 6 * s, fy - 14 * s, 6.5f * s);
+        head1.Body.Velocity = new Vec2(throwV * 1.05f, -RR(220, 320) * s);
+        SpawnDebris(0, fx, fy - 22 * s, throwV / 30 * 1.1f, -RR(6, 10) * s, sl.dir * 20, RR(-15, 15), 7 * s, 0, 30);
+        SpawnDebris(2, fx + sl.dir * 8 * s, fy - 14 * s, throwV / 30, -RR(4, 8) * s, 0, RR(-20, 20), 6 * s, 0, 30);
+        Say("Hoppaa!", fx, fy - 40 * s);
+    }
+
+    void DrawSleds(Graphics g)
+    {
+        foreach (Sled sl in sleds)
+        {
+            Rengine.Body b = sl.body;
+            float r = b.Radius;
+            GraphicsState st = g.Save();
+            g.TranslateTransform(b.Position.X, b.Position.Y + r);       // kizagin tabani
+            g.RotateTransform(sl.angle);
+            g.ScaleTransform(sl.dir, 1);
+            float L = r * 3.2f;
+            // kizak: kizaklar + tahta
+            using (Pen runner = new Pen(Color.FromArgb(150, 30, 35), Math.Max(2, 2.2f * s)))
+            {
+                g.DrawLine(runner, -L / 2, -1, L / 2 - r * 0.3f, -1);
+                g.DrawArc(runner, L / 2 - r * 0.7f, -r * 0.8f, r * 0.8f, r * 0.8f, 270, 180);
+                g.DrawLine(runner, -L * 0.3f, -1, -L * 0.3f, -r * 0.45f);
+                g.DrawLine(runner, L * 0.25f, -1, L * 0.25f, -r * 0.45f);
+            }
+            using (SolidBrush wood = new SolidBrush(Color.FromArgb(160, 105, 55)))
+                g.FillRectangle(wood, -L / 2, -r * 0.7f, L * 0.9f, r * 0.3f);
+            using (Pen plank = new Pen(Color.FromArgb(110, 70, 35), 1))
+                for (int k = 1; k < 4; k++) g.DrawLine(plank, -L / 2 + k * L * 0.22f, -r * 0.7f, -L / 2 + k * L * 0.22f, -r * 0.4f);
+            if (!sl.crashed)
+            {
+                // kucuk kardan adam oturuyor
+                float r1 = r * 0.95f, r2 = r * 0.68f;
+                float by = -r * 0.7f - r1 * 0.85f, hy = by - r1 - r2 * 0.7f;
+                g.FillEllipse(bSnow, -r1 - r * 0.1f, by - r1, r1 * 2, r1 * 2);
+                g.DrawEllipse(pEdge2, -r1 - r * 0.1f, by - r1, r1 * 2, r1 * 2);
+                using (Pen rope = new Pen(Color.FromArgb(110, 70, 35), Math.Max(1.5f, 2 * s)))
+                {
+                    g.DrawLine(rope, r1 * 0.5f, by - r1 * 0.3f, L / 2 - r * 0.25f, -r * 0.5f);   // kol + ip
+                    g.DrawLine(rope, -r1 * 0.9f, by - r1 * 0.4f, -r1 * 1.6f, by - r1 * 1.1f); // sallanan kol
+                }
+                g.FillEllipse(bSnow, -r2, hy - r2, r2 * 2, r2 * 2);
+                g.DrawEllipse(pEdge2, -r2, hy - r2, r2 * 2, r2 * 2);
+                g.FillRectangle(bRed, -r2 * 0.9f, hy + r2 * 0.55f, r2 * 1.8f, r2 * 0.35f);
+                g.FillRectangle(bRed, -r2 * 0.9f, hy + r2 * 0.6f, r2 * 0.3f, r2 * 0.9f);    // ruzgarda atki ucu
+                float er = Math.Max(2, r2 * 0.22f);
+                g.FillEllipse(bCoal, r2 * 0.15f, hy - r2 * 0.3f, er, er);
+                g.FillEllipse(bCoal, r2 * 0.55f, hy - r2 * 0.3f, er, er);
+                g.FillPolygon(bOrange, new PointF[] { new PointF(r2 * 0.5f, hy), new PointF(r2 * 0.5f, hy + r2 * 0.25f), new PointF(r2 * 1.5f, hy + r2 * 0.1f) });
+                g.FillRectangle(bHat, -r2 * 0.9f, hy - r2 * 0.95f, r2 * 1.8f, r2 * 0.22f);
+                g.FillRectangle(bHat, -r2 * 0.6f, hy - r2 * 1.75f, r2 * 1.2f, r2 * 0.85f);
+            }
+            g.Restore(st);
+        }
     }
 }

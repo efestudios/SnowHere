@@ -25,6 +25,7 @@
 - Sabit zaman adımı. `Update(dt)` her bilgisayarda aynı sonucu verir. Aynı tohum aynı simülasyonu üretir.
 - Olaylar: çarpma (`Impact`), eklem kırılması, gövde ekleme/çıkarma, adım öncesi/sonrası.
 - Modül sistemi: `IRengineModule` ile kendi motorunu çekirdeğe tak.
+- `WindBlownSystem`: rüzgârın taşıdığı hafif nesneler (yaprak, poşet, kâğıt). Takla atar, çırpınır, rüzgâr dinince yere konar.
 
 **Rengine : Snow**
 - `WeatherSystem`: hava durumu. WMO kodlarını (Open-Meteo vb.) doğrudan okur ve hava değişimlerini yumuşak geçişle yapar. Rüzgâr yönünü ekrana çevirir, fırtınada şimşek üretir.
@@ -38,6 +39,9 @@
 - `SnowmanBuilder`: üst üste konan 3 büyük top kardan adam olur. Kardan adam sallanır, sert darbeyle dağılır, şapkası ve burnu uçar.
 - `WaterFlow`: su çukurlara dolar, düzleşir ve gidere akar.
 - `IcicleSystem`: buz sarkıtları 0°C civarında büyür, sıcakta erir.
+- `SnowDrift`: sert rüzgâr kar tozunu kaldırır, rüzgâr yönünde taşır, duvar dibinde ve kuytuda birikinti yapar.
+- Dolu (`WeatherState.Hail`, `PrecipitationKind.Hail`): taneler zıplar, gövdelere çarpar (`HailHit`), sonra erir.
+- Kürek: `Snowpack.Shovel` karı bir bıçak gibi önüne iter, açık kenardan aşağı döker.
 - `SnowScene`: hepsini tek satırda kurar.
 
 ## Hızlı başlangıç
